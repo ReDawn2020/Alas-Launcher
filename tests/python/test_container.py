@@ -279,46 +279,6 @@ class SelectionValidationTests(unittest.TestCase):
                 container.validate_selection(value, "main")
 
 
-class CompatibleRequirementsTests(TemporaryTestCase):
-    def test_private_compatibility_copy_preserves_source_and_ocr_api(self):
-        original = (
-            "# user dependency lock\n"
-            "mxnet==1.6.0              # original version\n"
-            "cnocr==1.2.2\n"
-            "numpy==1.16.6\n"
-            "requests==2.18.4\n"
-            "opencv-python==4.5.3.56\n"
-            "opencv-python-headless==4.5.3.56\n"
-            "pywin32==301\n"
-            "uvicorn[standard]==0.17.6 # preserve extras\n"
-            "onepush==1.4.0\n"
-        )
-        source = self.write(self.base, "requirements.txt", original)
-        before = source.read_bytes()
-        result = container.compatible_requirements(source.read_text(encoding="utf-8"))
-        self.assertEqual(source.read_bytes(), before)
-        self.assertEqual(original, before.decode("utf-8"))
-        self.assertIn("mxnet==1.5.1\n", result)
-        self.assertIn("cnocr==1.2.2\n", result)
-        self.assertIn("numpy==1.19.5\n", result)
-        self.assertIn("requests==2.22.0\n", result)
-        self.assertIn("uvicorn[standard]==0.17.6 # preserve extras\n", result)
-        self.assertIn("onepush==1.4.0\n", result)
-        self.assertIn("# user dependency lock\n", result)
-        self.assertNotIn("pywin32", result.lower())
-        self.assertNotIn("opencv-python", result.lower())
-
-    def test_unsupported_ocr_lock_requires_explicit_image_update(self):
-        for content in ("cnocr==2.0.0\nmxnet==1.9.1\n", "numpy==1.19.5\n"):
-            with self.subTest(content=content), self.assertRaises(container.BootstrapError):
-                container.compatible_requirements(content)
-
-    def test_non_fixed_requirements_are_rejected(self):
-        for requirement in ("custom-package>=1", "-r another-file.txt", "custom-package @ file:///tmp/package"):
-            with self.subTest(requirement=requirement), self.assertRaises(container.BootstrapError):
-                container.compatible_requirements("mxnet==1.6.0\n" + requirement + "\n")
-
-
 class FrontendFingerprintTests(TemporaryTestCase):
     def setUp(self):
         super().setUp()

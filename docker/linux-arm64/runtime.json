@@ -1,0 +1,8 @@
+{
+  "schema": 2,
+  "python_image": "python:3.14.9-slim-bookworm",
+  "python": "3.14.9",
+  "uv": "0.13.5",
+  "dependency_source": "backend pyproject.toml + uv.lock (locked, runtime only)",
+  "ocr": "original Alas models converted to ONNX, CPUExecutionProvider"
+}

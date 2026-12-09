@@ -174,6 +174,30 @@ pub(crate) fn configure_python_child(command: &mut Command, private: &Path, fing
         .env("ALAS_UV", tools.join(format!("tools/uv/{UV_VERSION}/{}", if cfg!(windows) { "uv.exe" } else { "uv" })));
 }
 
+/// uv 在发现失效环境时可能直接移除并重建；先保留原目录，失败和取消也能找回。
+/// Windows 的 uv trampoline 还可能内嵌基础解释器路径，不能仅改 pyvenv.cfg。
+fn preserve_unusable_environment(private: &Path, name: &str, cancel: &AtomicBool, force: bool) -> Result<Option<PathBuf>> {
+    ensure_not_cancelled(cancel)?;
+    let environment = components::secure_target(private, name)?;
+    if !environment.exists() { return Ok(None); }
+    let executable = python(&environment);
+    if !force && environment.join("pyvenv.cfg").is_file() && executable.is_file() {
+        let mut probe = Command::new(&executable);
+        probe.args(["-I", "-B", "-c", "import os,sys; raise SystemExit(sys.prefix == sys.base_prefix or not os.path.isfile(sys._base_executable) or not os.path.samefile(sys.prefix, sys.argv[1]))"])
+            .arg(&environment);
+        for key in ["PYTHONHOME", "PYTHONPATH", "VIRTUAL_ENV", "CONDA_PREFIX", "CONDA_DEFAULT_ENV"] { probe.env_remove(key); }
+        // 无法创建进程（如权限不足）应原样报错；只有实际启动失败或超时才归档。
+        if crate::setup::capture(&mut probe, cancel, std::time::Duration::from_secs(10))?.is_some() {
+            return Ok(None);
+        }
+    }
+    ensure_not_cancelled(cancel)?;
+    let backup = components::secure_target(private, &format!("{name}-backup-{}", chrono::Local::now().format("%Y%m%d%H%M%S%f")))?;
+    fs::rename(&environment, &backup)?;
+    info!(forced = force, "Preserved a private uv environment before rebuilding it");
+    Ok(Some(backup))
+}
+
 pub(crate) fn prepare(root: &Path, private: &Path, sources: &Preferences,
     cancel: Arc<AtomicBool>, force: bool) -> Result<PathBuf> {
     let uv = ensure_uv(sources, cancel.clone())?;
@@ -181,10 +205,7 @@ pub(crate) fn prepare(root: &Path, private: &Path, sources: &Preferences,
     let name = format!("uv-{}", &fingerprint[..20]);
     let environment = components::secure_target(private, &name)?;
     fs::create_dir_all(private)?;
-    if force && environment.exists() {
-        let backup = components::secure_target(private, &format!("{name}-backup-{}", chrono::Local::now().format("%Y%m%d%H%M%S%f")))?;
-        fs::rename(&environment, backup)?;
-    }
+    preserve_unusable_environment(private, &name, &cancel, force)?;
     let preferred = env::var_os("ALAS_PYTHON").map(PathBuf::from);
     let tools = components::tools_dir();
     // 每次启动都做 locked sync，才能让 uv 拒绝范围外的已有解释器和过期锁文件。
@@ -239,6 +260,31 @@ mod tests {
     }
 
     #[test]
+    fn incomplete_private_environment_is_backed_up_without_losing_files() {
+        let temp = tempfile::tempdir().unwrap();
+        let environment = temp.path().join("uv-incomplete");
+        fs::create_dir_all(&environment).unwrap();
+        fs::write(environment.join("keep"), "partially installed dependencies").unwrap();
+        fs::write(environment.join("pyvenv.cfg"), "home = /missing/python\n").unwrap();
+        let backup = preserve_unusable_environment(temp.path(), "uv-incomplete", &AtomicBool::new(false), false).unwrap().unwrap();
+        assert!(!environment.exists());
+        assert_eq!(fs::read_to_string(backup.join("keep")).unwrap(), "partially installed dependencies");
+        assert!(backup.join("pyvenv.cfg").is_file());
+        assert!(preserve_unusable_environment(temp.path(), "uv-incomplete", &AtomicBool::new(false), false).unwrap().is_none());
+    }
+
+    #[test]
+    fn cancelled_environment_check_leaves_original_directory_untouched() {
+        let temp = tempfile::tempdir().unwrap();
+        let environment = temp.path().join("uv-existing");
+        fs::create_dir_all(&environment).unwrap();
+        fs::write(environment.join("keep"), "existing environment").unwrap();
+        assert!(preserve_unusable_environment(temp.path(), "uv-existing", &AtomicBool::new(true), true).is_err());
+        assert_eq!(fs::read_to_string(environment.join("keep")).unwrap(), "existing environment");
+        assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 1);
+    }
+
+    #[test]
     #[ignore = "uses an explicitly supplied uv/Python to test locked sync without downloads"]
     fn real_uv_sync_preserves_project_and_rejects_out_of_range_python() {
         let uv = PathBuf::from(env::var_os("ALAS_UV_TEST_EXE").expect("ALAS_UV_TEST_EXE"));
@@ -276,6 +322,22 @@ mod tests {
         assert_eq!(fs::read(project.join("uv.lock")).unwrap(), locked);
         assert_eq!(fs::read_to_string(project.join("pyproject.toml")).unwrap(), project_text);
         assert!(!project.join(".venv").exists());
+        assert!(preserve_unusable_environment(temp.path(), "private", &AtomicBool::new(false), false).unwrap().is_none());
+        fs::write(private.join("keep"), "dependencies before relocation").unwrap();
+        let config = private.join("pyvenv.cfg");
+        let relocated = fs::read_to_string(&config).unwrap().lines().map(|line| {
+            if line.starts_with("home = ") { format!("home = {}", temp.path().join("missing-base-python").display()) }
+            else { line.to_owned() }
+        }).collect::<Vec<_>>().join("\n") + "\n";
+        fs::write(config, &relocated).unwrap();
+        let backup = preserve_unusable_environment(temp.path(), "private", &AtomicBool::new(false), false).unwrap().unwrap();
+        assert_eq!(fs::read_to_string(backup.join("keep")).unwrap(), "dependencies before relocation");
+        assert_eq!(fs::read_to_string(backup.join("pyvenv.cfg")).unwrap(), relocated);
+        let mut restored = sync_command(&uv, &project, &private, temp.path(), &sources, None, Some(&python));
+        restored.arg("--offline");
+        assert!(crate::setup::run_status_command(&mut restored, &AtomicBool::new(false)).unwrap().success());
+        assert!(preserve_unusable_environment(temp.path(), "private", &AtomicBool::new(false), false).unwrap().is_none());
+        assert_eq!(fs::read(project.join("uv.lock")).unwrap(), locked);
         fs::write(project.join("pyproject.toml"), project_text.replace("0.1.0", "0.2.0")).unwrap();
         let mut stale = sync_command(&uv, &project, &private, temp.path(), &sources, None, Some(&python));
         stale.arg("--offline");

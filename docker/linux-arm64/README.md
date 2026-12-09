@@ -1,18 +1,18 @@
 # Alas / ReDawnUI：Linux ARM64 Docker
 
-这是**构建工程**，用于在 Linux ARM64 上运行当前 Alas / ReDawnUI 后端，通过浏览器访问。没有桌面启动器窗口。仓库地址、分支、配置和运行库与容器镜像分开保存；不接入原启动器的自更新、证书或发布服务器。
+这是在 64 位 ARM Linux 上构建并运行 Alas / ReDawnUI 的工程，通过浏览器访问，无需桌面窗口。当前版本面向 **Python 3.14、uv.lock 和 ONNX Runtime** 后端。交付物是构建源码包；尚未构建或导出镜像。
 
-当前版本适配 `requirements.txt` 中包含 `mxnet==1.6.0`、`cnocr==1.2.2` 的后端。必须填写**包含 `gui.py`、`module/api/app.py` 和 ReDawnUI `frontend/` 的后端仓库**，不能填写桌面启动器源码地址。
+后端仓库必须包含 `gui.py`、`module/api/app.py`、`pyproject.toml`、`uv.lock`、ReDawnUI `frontend/package-lock.json` 及原有五套 ONNX OCR 模型。请填写自己的后端仓库地址与实际分支，不能填写桌面启动器仓库。旧版只有 `requirements.txt` 的后端会明确停止准备，不会自动转换或修改其依赖文件。
 
 ## 首次使用
 
-在 64 位 ARM Linux 主机上安装 Docker Engine 与 Compose v2，将本目录完整复制过去，然后执行：
+在 Linux ARM64 主机安装 Docker Engine 与 Compose v2，将本目录完整复制过去，执行：
 
 ```bash
 cp .env.example .env
 ```
 
-编辑 `.env`，填写自己的仓库地址和实际分支：
+编辑 `.env`，填写真实仓库、分支和访问密码，例如：
 
 ```dotenv
 ALAS_REPO_URL=https://你的Git服务器/你的账号/你的Alas仓库.git
@@ -23,97 +23,96 @@ ALAS_PORT=22267
 ALAS_WEBUI_PASSWORD=自己设置的访问密码
 ```
 
-分支不是 `main` 时要改为真实分支，例如 `master`。然后：
+`main` 只是示例；实际使用 `master` 或其他分支时必须相应修改。然后：
 
 ```bash
 docker compose up -d --build
 docker compose logs -f alas
 ```
 
-本机浏览器打开 `http://127.0.0.1:22267`。如果从另一台电脑访问 ARM 主机，先把 `ALAS_BIND_ADDRESS` 改为该主机的局域网 IP 或 `0.0.0.0`，设置密码，再运行 `docker compose up -d`，浏览器访问 `http://ARM主机IP:22267`。
+默认浏览器访问 `http://127.0.0.1:22267`。从其他电脑访问时，将 `ALAS_BIND_ADDRESS` 改为 ARM 主机的局域网 IP 或 `0.0.0.0`，设置密码并执行 `docker compose up -d --force-recreate`，再访问 `http://ARM主机IP:22267`。
 
-首次构建会下载约 462 MB 的 Conda 压缩依赖及系统包；首次启动还会安装后端依赖、构建前端，耗时取决于设备和网络。看到“准备完成，启动 ReDawnUI”且健康检查通过后再访问。可以用 `docker compose ps` 查看状态。
+镜像构建需要下载 Python/Node 基础镜像和 Debian 软件包；首次启动还会下载后端、同步 Python 依赖并构建前端。日志出现五模型探针成功与“准备完成，启动 ReDawnUI”后，使用 `docker compose ps` 查看健康状态。健康检查提供 20 分钟启动宽限，下载较慢时应结合日志判断进度。
 
-访问密码经子进程环境传入，由 ASGI 工厂读取后移除，不会被自动拼入进程命令行。环境密码为空时沿用后端已有的部署密码；高级用法中显式传入 `--key` 会优先于环境密码，`--run 实例名` 可在启动时选择实例。
+密码通过子进程环境传给 ASGI 工厂，读取后从后端环境移除，不会自动拼到进程命令行。未设置环境密码时，沿用后端部署配置中的密码。显式传入 `--key`（包括显式空值）优先于环境密码；`--run 实例名` 可选择启动实例。高级部署可另加只读 secret 挂载和 `ALAS_WEBUI_PASSWORD_FILE` 环境变量，内容在 bootstrap 中读取，优先于 `ALAS_WEBUI_PASSWORD`；默认 Compose 未配置该挂载。
 
-## 更新方式
+## 更新与覆盖升级
 
-**更新自己的 Alas / ReDawnUI 代码**：把修改推送到 `.env` 指定的后端仓库分支，待任务适合停止时，在宿主执行：
+**更新后端代码**：将修改推送到指定后端分支，待任务适合停止时执行：
 
 ```bash
 docker compose restart alas
 docker compose logs -f alas
 ```
 
-启动入口会：
+每次启动会按以下顺序准备：
 
-1. 首次向空数据目录克隆指定分支。
-2. 后续只在工作区干净且历史可快进时更新；有未提交或未跟踪修改、游离 HEAD、分叉时跳过。
-3. 网络临时不可用时保留并使用已有代码；首次克隆仍需要联网。
-4. 依赖指纹变化时新建独立 Python 环境；前端源码变化时执行 `npm ci` 和生产构建。
+1. 空目录首次克隆；已有干净、非游离且历史可快进的仓库才更新。有未提交或未跟踪文件、分叉或游离 HEAD 时跳过更新。远端不可用时继续使用已有代码。
+2. 根据后端项目文件、镜像入口与解释器身份选择私有环境，并始终执行 `uv sync --locked`，使用项目自己的 override 和索引，排除 dev/default groups。保留 uv 默认隔离构建，禁止自动下载另一套 Python。
+3. 每次启动都重新导入主要模块，检查 OpenCV/PyAV 往返、Pydantic 2，并对五个原始 ONNX 模型各执行一次 CPU 推理。失败时停止，不用旧 `.ready` 跳过检查。
+4. 前端有变化时，将源码复制到私有目录，运行 `npm ci --include=dev` 和 `npm run build`。静态资源从该私有产物提供，避免构建改脏后端已跟踪文件。已有完整且指纹相同的前端会复用。
 
-不会执行 `reset --hard`、`clean`、`stash` 或改写已有 origin。容器中的 WebUI 旧更新按钮及自动更新任务由进程内适配器接管，提示从宿主重启容器；它不会调用原有的强制重置更新器。**游戏任务调度器不受此适配器修改。**
+入口不执行 `reset --hard`、`clean` 或 `stash`，不改已有 origin、deploy 脚本、依赖声明、模拟器或任务调度源码。旧 WebUI 更新按钮与更新定时器通过进程内适配提示从宿主重启容器，不调用原强制更新器。后端正常初始化仍按自身流程读写业务配置。
 
-修改 `.env` 的仓库地址、分支或密码后，应执行 `docker compose up -d --force-recreate`；单纯 `restart` 不会重新加载 Compose 环境变量。切换分支同样必须满足快进要求，不会丢弃本地提交。
+**修改 `.env`**（包括仓库、分支、密码、端口）后执行：
 
-**更新 Docker 运行环境或启动入口**：取得新版构建工程，保留当前 `.env` 与 `data/`，执行：
+```bash
+docker compose up -d --force-recreate
+```
+
+`restart` 不重新加载 Compose 环境变量。切换分支仍要求快进，不丢弃本地提交。
+
+**覆盖升级本工程**：先停止容器并备份 `.env` 和整个 `data/`，解压新版工程到原目录。发行包不含 `.env` 或 `data/`，保留这两个路径后执行：
 
 ```bash
 docker compose build --pull
 docker compose up -d --force-recreate
+docker compose logs -f alas
 ```
 
-本方案没有预先发布到镜像仓库，因此 `docker compose pull` 不能代替本地构建。仅更新 Python 业务脚本通常无需重新构建镜像；迁移到新 OCR、Python 或不再兼容的依赖栈时需要相应的新镜像。
+从旧 Python 3.7/MXNet Docker 工程升级时，先确保选中的后端已有新版 uv 锁和 ONNX 模型。新环境使用 `uv-` 指纹目录，保留旧环境和配置，旧环境不会复用。旧工程的四个 Conda/MXNet 专用文件已从新版移除；覆盖解压不会自动删除本地遗留文件，新 Dockerfile 也不引用它们，无需运行旧脚本。
 
-## 持久化和迁移
+工程未发布镜像仓库，`docker compose pull` 不能代替本地构建。仅更新兼容的后端业务脚本一般无需重建镜像；后端 Python 范围不再包含 3.14.9 或需要新系统运行库时应取得相应新版工程。
 
-当前目录的 `data/` 绑定到容器 `/data`：
+## 持久化与迁移
 
 | 宿主路径 | 内容 |
 | --- | --- |
-| `data/repository/` | 独立后端 Git 仓库，包含正常运行产生的 `config/`、`log/` 和前端构建产物 |
-| `data/state/runtimes/` | 各依赖版本对应的隔离 Python 环境、私有兼容清单和就绪标记 |
-| `data/state/` | 前端指纹及单实例锁 |
-| `data/cache/` | pip / npm 下载缓存 |
-| `data/home/` | 容器工具用户目录、ADB 密钥等 |
+| `data/repository/` | 独立后端 Git 仓库与正常运行的 `config/`、`log/` 等数据 |
+| `data/state/runtimes/uv-<指纹>/` | 按项目文件与镜像身份隔离的 Python 环境及就绪标记 |
+| `data/state/frontends/<指纹>/source/` | 私有前端源码副本、node_modules 和 dist |
+| `data/state/container.lock` | 跨准备与运行阶段保持的单实例锁 |
+| `data/cache/` | uv、npm 下载缓存 |
+| `data/home/` | 容器工具用户目录及 ADB 密钥等 |
 
-停止、删除或重建容器不会清空这个绑定目录。迁移设备时先 `docker compose down`，备份整个 `data/` 和 `.env`，再在另一台 Linux ARM64 主机恢复。不同实例必须使用独立的目录和端口，不能同时共享同一数据卷。不要在容器运行期间从外部修改仓库。
+默认将 `./data` 绑定到 `/data`。停止、删除、重建容器不会清空该目录。迁移设备前先 `docker compose down`，备份完整数据与 `.env`，再在目标 Linux ARM64 主机恢复。每个实例使用独立的数据目录和端口，不同时共享数据卷。容器运行时不要从外部修改仓库。
 
-已有配置可在容器停止后复制到 `data/repository/config/`。请只迁移自己的实例配置和必要的部署设置，勿把 Windows 的 `.venv`、`toolkit` 或整个旧 Python 环境复制进容器。启动适配器仅在内存中改用容器原生 Git / ADB / Python 路径，不覆盖迁移后的部署文件。ReDawnUI 自身仍会按原有流程读写业务配置。
+迁移配置时只复制自己的实例配置及必要的部署设置到 `data/repository/config/`，不要复制 Windows `.venv`、`toolkit` 或旧解释器。主进程及 Python 3.14 forkserver/spawn 重载的任务子进程均会安装内存适配，使用容器原生 Git/ADB/Python 路径，不将这些覆盖值写入部署文件。保留数据卷中的原配置与旧环境有助于恢复，但旧环境不会因停止或准备失败自动删除。
 
-## 设备和 ADB
+## 设备与 ADB
 
-镜像安装 Debian 原生 ARM64 ADB。ARM 主机运行 Alas，通过网络连接实际 Android 设备或另一台机器上的模拟器；此镜像不提供 Android 模拟器。
-
-可先测试网络 ADB：
+镜像安装 Debian 原生 ARM64 ADB。Alas 通过网络连接实际 Android 设备或另一台机器的模拟器；镜像本身不提供 Android 模拟器。
 
 ```bash
 docker compose exec alas adb connect 192.168.1.20:5555
 docker compose exec alas adb devices
 ```
 
-然后在 ReDawnUI 的设备配置中填写同样的 IP 与端口。容器内的 `127.0.0.1` 指向容器本身，不能用它表示别的电脑上的 MuMu。若迁移了 Windows 专用截图/控制模式，也需在界面选择目标设备支持的方式。默认 Compose 不挂载 USB、不需要特权模式。
+在 ReDawnUI 填写同样的 IP 与端口。容器内的 `127.0.0.1` 是容器本身，不能表示其他电脑的 MuMu。迁移 Windows 专用截图/控制模式后，需在界面选择目标设备支持的方式。默认 Compose 不挂载 USB，不使用特权模式。
 
 ## 私有仓库
 
-公开 HTTPS 仓库直接填 URL。私有仓库可使用 SSH deploy key，将专用密钥及已确认的 `known_hosts` 只读挂载到 `/data/home/.ssh/`；或者配置 Git 凭据文件。不要把访问令牌放进 Git URL。本工程不包含你的仓库代码、密钥、现有配置或登录信息。
+公开 HTTPS 仓库直接填 URL。私有仓库可使用 SSH deploy key，将专用密钥和已经确认的 `known_hosts` 只读挂载到 `/data/home/.ssh/`，或配置 Git 凭据文件。不要把令牌或密码放进仓库 URL。构建包不包含后端源码、现有配置、用户密钥或登录信息。
 
-## ARM64 依赖兼容说明
+## 运行环境与当前验证边界
 
-- Python 使用官方 Anaconda Linux ARM64 3.7.16，保留旧后端 Python 3.7 兼容性。
-- 当前后端原锁是 MXNet 1.6，但它没有官方 PyPI ARM64 二进制。镜像采用官方 Anaconda **MXNet 1.5.1** 和对应共享库，仍在 CnOCR 1.2.2 声明的 `>=1.5,<1.7` 范围内。没有迁移到 CnOCR 2.x，也没有更换模型格式。
-- NumPy 改为 1.19.5；SciPy / pandas / Pillow / matplotlib 等仅在**容器私有依赖副本**中使用相应 ARM64 版本。原始 `requirements.txt` 不改动。
-- 原生 OpenCV 与 MXNet 共享库由同一份 Conda 锁提供，避免同时安装两套 cv2。PyAV 10.0.0 使用 Cython 0.29.37 从源码构建；psutil 等无 ARM64 wheel 的包由镜像内编译工具构建。`CC` / `CXX` / `AR` / `LDSHARED` 显式使用系统 GCC 工具，构建时先编译并导入一个真实 CPython 扩展，检查 Python 头文件及工具链。
-- Conda 完整闭包为 114 个固定文件，`conda-linux-aarch64.lock` 包含 SHA-256；micromamba 引导程序也校验固定 SHA-256。依赖分别适用其上游许可证和频道条款。
-- 每个新运行环境必须通过 `pip check`、主要模块同进程导入、MXNet 张量计算及 OpenCV/PyAV 图像转换才会启动网页。**这些启动检查不等于实际游戏任务与 OCR 模型推理验证。**
+- 镜像使用 `python:3.14.9-slim-bookworm`、Node 24 和固定 SHA-256 引导的 uv 0.13.5，限制目标 `linux/arm64`。依赖以所选后端的 `pyproject.toml`/`uv.lock` 为准。
+- 当前审计后端要求 `>=3.14.6,<3.14.14`。Linux aarch64 普通 GIL CPython 3.14 的 90 个运行依赖中，87 个有匹配 wheel，3 个使用已下载并核对锁摘要的纯 Python sdist。该结论是静态发行包审计，不是成功安装记录。
+- 后端有意 override `uiautomator2` 的 `packaging~=20.3` 为 `24.2`，因此不把普通 `pip check` 的这条已知元数据差异当作无差别失败门槛；实际 `uv sync --locked`、导入与模型推理仍必须通过。
+- 五模型文件与原字典的名称、epoch、字典摘要、输出类别数已只读核对；实际 ARM64 推理由目标机启动探针执行，当前尚未完成。完整 OpenCV 所需图形共享库保留；ELF 外部共享库闭包尚未验证。
+- 当前 Windows 宿主没有可用 Docker Engine/WSL/Linux ARM64 运行环境，未完成真实镜像构建、容器 HTTP、ARM64 OCR 或游戏任务。自动测试与目标机验收细节见 [验证记录](VALIDATION.md)。
 
-## 当前验证状态
-
-工程在 Windows 宿主准备，此机器没有可用的 Docker / WSL / Linux ARM64 执行环境，且 Docker 官方镜像站连接被远端重置。因此当前交付物不是已构建的镜像 tar，未完成真实 `docker build`、容器 HTTP 启动或目标设备 OCR 推理测试。
-
-已完成：官方 ARM64 Python / MXNet / OpenCV 完整依赖求解、显式锁读取验证；原生 MXNet 文件 ARM64 ELF 架构检查；仓库快进更新、改动保护、指纹、兼容清单、无桌面入口、密码和更新隔离等自动测试。最终验证记录见 [VALIDATION.md](VALIDATION.md)。
-
-在 ARM64 主机上构建和启动后，可执行：
+目标机启动后执行：
 
 ```bash
 docker compose ps
@@ -121,24 +120,23 @@ docker compose exec alas python /opt/alas-container/container.py healthcheck
 docker compose logs --tail=100 alas
 ```
 
-确认健康后，在 ReDawnUI 中完成 ADB 截图、OCR 和一个短任务的实际验证。不要仅凭健康检查认为全部模拟器与任务都已验证。
+健康检查通过后，再实际验证浏览器、ADB 截图、真实图像 OCR 和一个短任务。启动探针的白图推理只检验模型执行，不评价真实截图识别质量。
 
-如要传给不方便构建的另一台 ARM64 主机，可在已构建成功的机器上导出：
+若要给另一台 ARM64 主机传递镜像，需先在构建成功的机器导出：
 
 ```bash
 docker image save alas-redawnui:linux-arm64 | gzip > alas-redawnui-linux-arm64-image.tar.gz
 ```
 
-目标机使用 `docker load -i alas-redawnui-linux-arm64-image.tar.gz`，仍需保留本目录的 Compose、`.env` 和数据卷。
+目标机 `docker load -i alas-redawnui-linux-arm64-image.tar.gz`，仍需本工程 Compose、`.env` 与持久化数据。这是目标机操作说明，当前包不包含镜像 tar。
 
-## 文件
+## 工程文件
 
-- [Dockerfile](Dockerfile)：Linux ARM64 镜像构建。
-- [compose.yaml](compose.yaml) / [.env.example](.env.example)：启动与仓库配置。
-- [container.py](container.py)：安全更新、私有环境、前端构建、健康检查与单实例锁。
-- [headless.py](headless.py)：直接启动 ASGI，并以进程内适配禁用旧强制更新入口。
-- [prepare_native.py](prepare_native.py)：暴露 ARM64 原生包及其真实元数据，避免 pip 误装 x86 wheel。
-- [verify_compiler.py](verify_compiler.py)：在镜像构建中编译并导入原生 CPython 扩展。
-- [conda-linux-aarch64.lock](conda-linux-aarch64.lock) / [requirements.lock](requirements.lock)：固定的基础运行库和兼容版本记录。
-- [VALIDATION.md](VALIDATION.md)：实际检查结果及目标主机验收步骤。
-- [LICENSE](LICENSE)：启动器工程沿用的 GPL-3.0 许可证。
+- [Dockerfile](Dockerfile)：Python/Node/uv 与系统运行库镜像。
+- [Compose](compose.yaml) / [环境配置示例](.env.example)：仓库、端口及持久化。
+- [启动入口](container.py)：快进更新、locked sync、私有前端、密码与数据卷锁。
+- [无桌面入口](headless.py)：ASGI 工厂、静态资源及内存适配。
+- [运行探针](probe_runtime.py)：主要导入、图像转换与五模型 CPU 推理。
+- [运行环境说明](runtime.json) / [uv 引导摘要](uv-bootstrap.txt)：环境指纹输入与固定引导包。
+- [验证记录](VALIDATION.md)：真实结果与未执行事项。
+- [许可证](LICENSE)：本工程 GPL-3.0；依赖及基础镜像各遵循上游许可证。

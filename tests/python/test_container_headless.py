@@ -5,11 +5,13 @@ No real backend imports, dependency installation, network or emulator startup.
 Doubles follow ReDawnUI's module/api/app.py argument parser, UpdateService's
 public methods/status, and module/webui/config.py's write-on-change behavior.
 """
+import builtins
 import contextlib
 import importlib.util
 import json
 import os
 from pathlib import Path
+import runpy
 import sys
 import tempfile
 import types
@@ -32,23 +34,41 @@ headless = load_subject("launcher_headless_test_subject", "headless.py")
 container = load_subject("launcher_headless_container_test_subject", "container.py")
 
 
-def invoke_factory(argv, environment):
-    """Run the real headless factory against a harmless create_app double."""
-    modules = {name: types.ModuleType(name) for name in ("module", "module.api", "module.api.app")}
-    for name in ("module", "module.api"):
+def backend_modules():
+    """Replace the backend, including its required first-import compatibility shim."""
+    names = ("module", "module.device", "module.device.pkg_resources", "module.api", "module.api.app")
+    modules = {name: types.ModuleType(name) for name in names}
+    for name in ("module", "module.device", "module.api"):
         modules[name].__path__ = []
+    return modules
+
+
+def invoke_factory(argv, environment):
+    """Run the real headless factory with harmless backend and frontend doubles."""
+    modules = backend_modules()
 
     def create_app(password=None, runs=None):
         return types.SimpleNamespace(password=password, runs=runs,
                                      environment=dict(os.environ), argv=list(sys.argv))
 
+    def install_frontend(application, directory):
+        application.frontend_directory = directory
+        return application
+
     factory = mock.Mock(side_effect=create_app)
+    frontend = mock.Mock(side_effect=install_frontend)
     modules["module.api.app"].create_app = factory
     with mock.patch.dict(sys.modules, modules), mock.patch.dict(
         os.environ, environment, clear=True
-    ), mock.patch.object(sys, "argv", list(argv)):
+    ), mock.patch.object(sys, "argv", list(argv)), mock.patch.object(
+        headless, "install_frontend", frontend
+    ):
         application = headless.app()
     factory.assert_called_once()
+    if environment.get("ALAS_FRONTEND_DIR"):
+        frontend.assert_called_once_with(application, environment["ALAS_FRONTEND_DIR"])
+    else:
+        frontend.assert_not_called()
     return application
 
 
@@ -273,12 +293,14 @@ class AdapterTests(TemporaryTestCase):
 
     def test_backend_locale_aliases_and_unknown_language_have_expected_fallbacks(self):
         messages = {}
-        for language in ("en", "ja", "en-US", "ja-JP", "unknown-language"):
+        for language in ("en", "ja", "zh-neko", "en-US", "ja-JP", "zh-CN-neko", "unknown-language"):
             service_type, service = new_update_service()
             headless.install_adapters(self.deploy_config(language), service_type)
             messages[language] = service.check()["message"]
         self.assertEqual(messages["en-US"], messages["en"])
         self.assertEqual(messages["ja-JP"], messages["ja"])
+        self.assertEqual(messages["zh-CN-neko"], messages["zh-neko"])
+        self.assertIn("喵", messages["zh-CN-neko"])
         self.assertEqual(messages["unknown-language"], messages["en"])
         service_type, service = new_update_service()
         headless.install_adapters(types.SimpleNamespace(), service_type)
@@ -295,12 +317,10 @@ class HeadlessMainTests(TemporaryTestCase):
         captured = types.SimpleNamespace()
         argv = [str(SCRIPTS / "headless.py")] + list(arguments)
         environment = dict(environment or {}, ALAS_DATA_DIR=str(repository.parent))
-        modules = {}
-        for name in ("module", "module.api", "module.webui", "module.webui.setting",
-                     "module.api.update_service", "module.api.app", "uvicorn"):
+        modules = backend_modules()
+        for name in ("module.webui", "module.webui.setting", "module.api.update_service", "uvicorn"):
             modules[name] = types.ModuleType(name)
-        for name in ("module", "module.api", "module.webui"):
-            modules[name].__path__ = []
+        modules["module.webui"].__path__ = []
         modules["module.webui.setting"].State = types.SimpleNamespace(deploy_config=config)
         modules["module.api.update_service"].UpdateService = service_type
         application = object()
@@ -324,11 +344,18 @@ class HeadlessMainTests(TemporaryTestCase):
         modules["uvicorn"].run = mock.Mock(side_effect=serve)
         with mock.patch.dict(sys.modules, modules), mock.patch.dict(
             os.environ, environment, clear=True
-        ), mock.patch.object(sys, "argv", list(argv)), mock.patch.object(sys, "path", list(sys.path)):
+        ), mock.patch.object(sys, "argv", list(argv)), mock.patch.object(
+            sys, "path", list(sys.path)
+        ), mock.patch.object(headless, "install_frontend", return_value=application) as frontend:
             headless.main()
             self.assertEqual(sys.argv, argv)
             self.assertNotIn("ALAS_WEBUI_PASSWORD", os.environ)
 
+        if environment.get("ALAS_FRONTEND_DIR"):
+            frontend.assert_called_once_with(application, environment["ALAS_FRONTEND_DIR"])
+        else:
+            frontend.assert_not_called()
+        captured.frontend = frontend
         captured.uvicorn = modules["uvicorn"].run
         captured.uvicorn.assert_called_once_with(
             headless.app, host="0.0.0.0", port=22267,
@@ -349,6 +376,87 @@ class HeadlessMainTests(TemporaryTestCase):
         self.assertEqual(config.writes, 0)
         self.assert_no_legacy_updates(captured.service)
         return captured
+
+    def test_multiprocessing_entry_reinstalls_adapters_without_starting_service_or_persisting_config(self):
+        repository = self.base / "data" / "repository"
+        repository.mkdir(parents=True)
+        config = self.deploy_config("zh-CN-neko")
+        before_file, before_config = config.file.read_bytes(), dict(config.config)
+        service_type, service = new_update_service()
+        modules = backend_modules()
+        for name in ("module.webui", "module.webui.setting", "module.api.update_service", "uvicorn"):
+            modules[name] = types.ModuleType(name)
+        modules["module.webui"].__path__ = []
+        modules["module.webui.setting"].State = types.SimpleNamespace(deploy_config=config)
+        modules["module.api.update_service"].UpdateService = service_type
+        modules["module.api.app"].create_app = mock.Mock(side_effect=AssertionError("worker must not create backend app"))
+        modules["uvicorn"].run = mock.Mock(side_effect=AssertionError("worker must not start uvicorn"))
+        with mock.patch.dict(sys.modules, modules), mock.patch.dict(
+            os.environ, {"ALAS_DATA_DIR": str(repository.parent)}, clear=True
+        ), mock.patch.object(sys, "path", list(sys.path)):
+            runpy.run_path(str(SCRIPTS / "headless.py"), run_name="__mp_main__")
+            self.assertEqual(Path.cwd(), repository)
+            self.assertEqual(sys.path[0], str(repository))
+            self.assertEqual(config.AdbExecutable, "/usr/bin/adb")
+            self.assertEqual(config.GitExecutable, "/usr/bin/git")
+            self.assertEqual(config.PythonExecutable, sys.executable)
+            self.assertIs(config.EnableReload, False)
+            self.assertEqual(service.check()["state"], "idle")
+            self.assertIn("喵", service.check()["message"])
+            self.assertIsNone(service.start_scheduler())
+        modules["module.api.app"].create_app.assert_not_called()
+        modules["uvicorn"].run.assert_not_called()
+        self.assertEqual(config.writes, 0)
+        self.assertEqual(config.config, before_config)
+        self.assertEqual(config.file.read_bytes(), before_file)
+        self.assert_no_legacy_updates(service)
+
+    def test_factory_imports_pkg_resources_before_importing_backend_app(self):
+        modules = backend_modules()
+        application = object()
+        modules["module.api.app"].create_app = mock.Mock(return_value=application)
+        events = []
+        original_import = builtins.__import__
+
+        def compatibility_import(name):
+            self.assertEqual(name, "module.device.pkg_resources")
+            events.append("pkg_resources")
+            return modules[name]
+
+        def guarded_import(name, *args, **kwargs):
+            if name == "module.api.app":
+                self.assertEqual(events, ["pkg_resources"], "the compatibility shim must run before backend imports")
+                events.append("api_app")
+            return original_import(name, *args, **kwargs)
+
+        with mock.patch.dict(sys.modules, modules), mock.patch.dict(
+            os.environ, {}, clear=True
+        ), mock.patch.object(sys, "argv", ["headless.py"]), mock.patch.object(
+            headless.importlib, "import_module", side_effect=compatibility_import
+        ) as compatibility, mock.patch.object(builtins, "__import__", new=guarded_import):
+            self.assertIs(headless.app(), application)
+        compatibility.assert_called_once_with("module.device.pkg_resources")
+        self.assertEqual(events, ["pkg_resources", "api_app"])
+        modules["module.api.app"].create_app.assert_called_once_with(password=None, runs=None)
+
+    def test_factory_returns_frontend_installer_result_for_the_exact_directory(self):
+        modules = backend_modules()
+        application, installed = object(), object()
+        modules["module.api.app"].create_app = mock.Mock(return_value=application)
+        directory = str(self.base / "state 副本" / "frontends" / "fixture" / "source" / "dist")
+        with mock.patch.dict(sys.modules, modules), mock.patch.dict(
+            os.environ, {"ALAS_FRONTEND_DIR": directory}, clear=True
+        ), mock.patch.object(sys, "argv", ["headless.py"]), mock.patch.object(
+            headless, "install_frontend", return_value=installed
+        ) as frontend:
+            self.assertIs(headless.app(), installed)
+        frontend.assert_called_once_with(application, directory)
+
+    def test_uvicorn_factory_preserves_frontend_directory(self):
+        directory = str(self.base / "state 副本" / "source" / "dist")
+        captured = self.serve({"ALAS_FRONTEND_DIR": directory})
+        self.assertEqual(captured.environment["ALAS_FRONTEND_DIR"], directory)
+        self.assertEqual(captured.frontend.call_args.args[1], directory)
 
     def test_uvicorn_factory_preserves_explicit_password_and_run_argv_after_adapters(self):
         environment_password = "environment-secret-must-not-win"
@@ -401,6 +509,7 @@ class ContainerMainTests(TemporaryTestCase):
         self.repository.mkdir(parents=True)
         (self.repository / "gui.py").write_text("# isolated backend fixture\n", encoding="utf-8")
         self.python = self.state / "runtimes" / "fixture" / "bin" / "python"
+        self.frontend = self.state / "frontends" / "fixture" / "source" / "dist"
 
     def launch(self, environment=None, arguments=(), from_sys_argv=False):
         environment = dict(environment or {}, ALAS_DATA_DIR=str(self.data))
@@ -422,7 +531,7 @@ class ContainerMainTests(TemporaryTestCase):
             stack.enter_context(mock.patch.object(container, "data_lock", side_effect=lambda _: contextlib.nullcontext()))
             captured.update = stack.enter_context(mock.patch.object(container, "update_repository", return_value="current"))
             captured.runtime = stack.enter_context(mock.patch.object(container, "prepare_runtime", return_value=self.python))
-            captured.frontend = stack.enter_context(mock.patch.object(container, "prepare_frontend"))
+            captured.frontend = stack.enter_context(mock.patch.object(container, "prepare_frontend", return_value=self.frontend))
             captured.execve = stack.enter_context(mock.patch.object(container.os, "execve", side_effect=execve))
             captured.log = stack.enter_context(mock.patch.object(container, "log"))
             stack.enter_context(mock.patch.object(container.subprocess, "run", side_effect=AssertionError("unexpected real subprocess")))
@@ -443,6 +552,7 @@ class ContainerMainTests(TemporaryTestCase):
         self.assertEqual(captured.argv[:3], [str(self.python), "-u", str(SCRIPTS / "headless.py")])
         self.assertEqual(captured.cwd, self.repository)
         self.assertNotIn("ALAS_WEBUI_PASSWORD_FILE", captured.environment)
+        self.assertEqual(captured.environment["ALAS_FRONTEND_DIR"], str(self.frontend))
 
     @staticmethod
     def factory_arguments(captured):
@@ -558,6 +668,38 @@ class ContainerMainTests(TemporaryTestCase):
         self.assertEqual(application.password, "explicit-cli-password")
         self.assertEqual(application.runs, ["Alas", "Nightly"])
         self.assertNotIn("ALAS_WEBUI_PASSWORD", application.environment)
+
+    def test_prepared_frontend_directory_overrides_inherited_directory_without_mutation(self):
+        inherited = "unrelated-host-frontend"
+        captured = self.launch({"ALAS_FRONTEND_DIR": inherited})
+        self.assert_executed(captured)
+        self.assertEqual(captured.parent_environment["ALAS_FRONTEND_DIR"], inherited)
+        application = self.factory_arguments(captured)
+        self.assertEqual(application.frontend_directory, str(self.frontend))
+        self.assertEqual(application.environment["ALAS_FRONTEND_DIR"], str(self.frontend))
+
+    def test_cli_password_and_explicit_empty_key_override_both_secret_file_and_environment(self):
+        password_file = self.base / "password.txt"
+        password_file.write_bytes(b"secret-file-password\r\n")
+        cases = [(["--key", "cli-password"], "cli-password"),
+                 (["-k", "alias-password"], "alias-password"),
+                 (["--key=equals-password"], "equals-password"),
+                 (["--key", ""], "")]
+        for options, expected in cases:
+            with self.subTest(options=options):
+                arguments = options + ["--run", "Alas", "Nightly"]
+                captured = self.launch({
+                    "ALAS_WEBUI_PASSWORD": "environment-password",
+                    "ALAS_WEBUI_PASSWORD_FILE": str(password_file),
+                }, arguments)
+                self.assert_executed(captured)
+                self.assertEqual(captured.argv[3:], arguments)
+                self.assertEqual(captured.environment["ALAS_WEBUI_PASSWORD"], "secret-file-password")
+                application = self.factory_arguments(captured)
+                self.assertEqual(application.password, expected)
+                self.assertEqual(application.runs, ["Alas", "Nightly"])
+                self.assertNotIn("ALAS_WEBUI_PASSWORD", application.environment)
+                self.assertEqual(password_file.read_bytes(), b"secret-file-password\r\n")
 
     def test_unreadable_password_file_fails_without_exec_or_environment_password_fallback(self):
         missing = self.base / "private" / "missing-password.txt"

@@ -1,14 +1,16 @@
-"""Headless Alas/ReDawnUI container bootstrap. Python 3.7+, stdlib only.
+"""Headless Alas/ReDawnUI bootstrap for a locked Python 3.14 uv project.
 
-All generated files live under /data. Backend source, origin, requirements and
-emulator/scheduler modules are never rewritten by this adapter.
+Generated environments and frontend output live under /data/state. Backend
+source, origin, dependency files and emulator/scheduler modules are not patched.
 """
 import contextlib
 import hashlib
 import json
 import os
 from pathlib import Path
+import platform
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -17,36 +19,8 @@ import urllib.request
 
 
 HERE = Path(__file__).resolve().parent
-# Keep CnOCR 1.x and its MXNet interface. ARM64 builds need newer numerical
-# wheels than the original 2021 x86-only lock. Changes affect a private copy.
-COMPATIBLE = {
-    "numpy": "numpy==1.19.5",
-    "scipy": "scipy==1.7.3",
-    "pandas": "pandas==1.3.5",
-    "pillow": "pillow==9.5.0",
-    "matplotlib": "matplotlib==3.5.3",
-    "mxnet": "mxnet==1.5.1",
-    "lxml": "lxml==4.9.4",
-    "pyyaml": "PyYAML==6.0.1",
-    "requests": "requests==2.22.0",
-    "urllib3": "urllib3==1.25.11",
-    "idna": "idna==2.8",
-}
-PROBE = """
-import importlib
-for name in ('uvicorn', 'starlette', 'numpy', 'mxnet', 'cnocr', 'av', 'cv2',
-             'scipy', 'pandas', 'PIL', 'adbutils', 'pydantic', 'yaml', 'rich', 'psutil'):
-    importlib.import_module(name)
-import mxnet as mx
-assert float(mx.nd.array([1., 2., 3.]).sum().asscalar()) == 6.0
-import av
-import cv2
-import numpy as np
-pixels = np.arange(12, dtype=np.uint8).reshape(2, 2, 3)
-rgb = cv2.cvtColor(pixels, cv2.COLOR_BGR2RGB)
-frame = av.VideoFrame.from_ndarray(rgb, format='rgb24')
-assert np.array_equal(frame.to_ndarray(format='rgb24'), rgb)
-"""
+UV = Path("/usr/local/bin/uv")
+PROJECT_FILES = ("pyproject.toml", "uv.lock", "uv.toml", ".python-version")
 
 
 class BootstrapError(RuntimeError):
@@ -170,25 +144,6 @@ def update_repository(root, state, url, branch, auto_update=True):
     return "current" if initial == target and current == branch else "updated"
 
 
-def compatible_requirements(text):
-    if not re.search(r"(?im)^\s*mxnet\s*==\s*1\.6\.0(?:\s|$)", text):
-        raise BootstrapError("此镜像适配 MXNet 1.6/CnOCR 1.x 版 Alas；后端依赖迁移后需重建对应镜像")
-    output = []
-    for line in text.splitlines():
-        stripped = line.strip()
-        if not stripped or stripped.startswith("#"):
-            output.append(line)
-            continue
-        match = re.match(r"^([\w.-]+)(?:\[[^\]]+\])?\s*==", stripped)
-        if not match:
-            raise BootstrapError("依赖清单包含非固定版本项；请为新依赖调整 Docker 镜像")
-        name = match.group(1).lower().replace("_", "-")
-        if name in ("pywin32", "opencv-python", "opencv-python-headless"):
-            continue
-        output.append(COMPATIBLE.get(name, line))
-    return "\n".join(output) + "\n"
-
-
 def run(command, cwd=None, env=None):
     result = subprocess.run(command, cwd=str(cwd) if cwd else None, env=env,
                             stdin=subprocess.DEVNULL)
@@ -229,66 +184,91 @@ def atomic_text(path, content):
             source.unlink()
 
 
+def runtime_fingerprint(root):
+    root = Path(root)
+    if not all((root / name).is_file() for name in PROJECT_FILES[:2]):
+        raise BootstrapError("此镜像需要新版后端的 pyproject.toml 和 uv.lock；旧源码已保留，请先安全更新后端")
+    digest = hashlib.sha256()
+    for name in PROJECT_FILES:
+        path = root / name
+        digest.update(name.encode() + b"\0")
+        if path.is_file():
+            content = path.read_bytes()
+            digest.update(b"1" + len(content).to_bytes(8, "big") + content)
+        else:
+            digest.update(b"0")
+    for name in ("runtime.json", "container.py", "probe_runtime.py"):
+        digest.update(name.encode() + b"\0" + (HERE / name).read_bytes())
+    for value in (Path(sys.executable).resolve().as_posix(), sys.version, platform.machine()):
+        digest.update(b"\0" + value.encode())
+    return digest.hexdigest()
+
+
+def uv_environment(environment):
+    clean = {name: value for name, value in os.environ.items()
+             if not name.upper().startswith("UV_") and name.upper() not in
+             ("PYTHONHOME", "PYTHONPATH", "VIRTUAL_ENV", "CONDA_PREFIX", "CONDA_DEFAULT_ENV")}
+    clean.update(UV_PROJECT_ENVIRONMENT=str(environment),
+                 UV_CACHE_DIR=str(environment.parents[2] / "cache" / "uv"),
+                 UV_PYTHON_DOWNLOADS="never", UV_PYTHON_INSTALL_BIN="0",
+                 UV_PYTHON_INSTALL_REGISTRY="0", UV_LINK_MODE="copy",
+                 UV_HTTP_TIMEOUT="60", UV_HTTP_RETRIES="2")
+    return clean
+
+
 def prepare_runtime(root, state):
-    requirements = root / "requirements.txt"
-    if not requirements.is_file():
-        raise BootstrapError("仓库缺少 requirements.txt")
-    content = compatible_requirements(requirements.read_text(encoding="utf-8"))
-    digest = hashlib.sha256(content.encode())
-    digest.update((HERE / "requirements.lock").read_bytes())
-    digest.update((HERE / "conda-linux-aarch64.lock").read_bytes())
-    digest.update(Path(sys.executable).resolve().as_posix().encode())
-    digest.update(sys.version.encode())
-    digest.update(os.uname().machine.encode())
-    digest.update((HERE / "container.py").read_bytes())
-    environment = state / "runtimes" / digest.hexdigest()[:24]
-    python = environment / "bin" / "python"
+    environment = state / "runtimes" / ("uv-" + runtime_fingerprint(root)[:24])
+    python = environment / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
     marker = environment / ".ready"
-    if not marker.is_file():
-        log("准备隔离 Python 环境；不修改后端 requirements.txt")
-        run([sys.executable, "-m", "venv", str(environment)])
-        private = environment / "requirements-compatible.txt"
-        atomic_text(private, content)
-        # Native MXNet/OpenCV and their complete shared-library closure come
-        # from the image. Keep pip metadata out of the overlay to avoid conda
-        # packages (pyOpenSSL etc.) conflicting with the backend's old lock.
-        site = next((environment / "lib").glob("python*/site-packages"))
-        atomic_text(site / "alas-native.pth", "/opt/alas-native\n")
-        run([str(python), "-m", "pip", "install", "--disable-pip-version-check",
-             "pip==23.1.2", "setuptools==67.8.0", "wheel==0.41.3", "Cython==0.29.37"])
-        run([str(python), "-m", "pip", "install", "--disable-pip-version-check", "--prefer-binary",
-             "--no-build-isolation", "--find-links", "/opt/alas-wheels", "-r", str(private)])
-        run([str(python), "-m", "pip", "check"])
-        run([str(python), "-B", "-c", PROBE], cwd=root)
-        atomic_text(marker, "ready\n")
+    if marker.exists():
+        marker.unlink()
+    log("按 uv.lock 同步隔离 Python 环境；保留旧环境和后端依赖文件")
+    run([str(UV), "sync", "--locked", "--no-dev", "--no-default-groups",
+         "--no-install-project", "--no-install-workspace", "--no-python-downloads",
+         "--python", sys.executable, "--project", str(root)], cwd=root,
+        env=uv_environment(environment))
+    if not python.is_file():
+        raise BootstrapError("uv 同步后未找到私有解释器；请查看 Python 版本范围及构建日志")
+    # Always probe: a cached .ready must not hide missing packages or new models.
+    run([str(python), "-B", str(HERE / "probe_runtime.py")], cwd=root,
+        env=child_environment(python))
+    atomic_text(marker, "ready\n")
     return python
 
 
 def child_environment(python):
-    environment = dict(os.environ)
-    for name in ("PYTHONHOME", "PYTHONPATH", "CONDA_PREFIX", "CONDA_DEFAULT_ENV"):
-        environment.pop(name, None)
+    environment = uv_environment(python.parent.parent)
     environment["PATH"] = str(python.parent) + os.pathsep + environment.get("PATH", "")
     environment["VIRTUAL_ENV"] = str(python.parent.parent)
     environment["ALAS_PYTHON"] = str(python)
+    environment["ALAS_UV"] = str(UV)
     return environment
 
 
 def prepare_frontend(root, state, python):
     current = frontend_fingerprint(root)
-    marker = state / "frontend-fingerprint.txt"
-    if ((root / "frontend" / "dist" / "index.html").is_file()
-            and marker.is_file() and marker.read_text(encoding="utf-8").strip() == current):
-        return
+    build = state / "frontends" / current
+    source = build / "source"
+    dist = source / "dist"
+    marker = build / ".ready"
+    if marker.is_file() and (dist / "index.html").is_file():
+        return dist
+    if marker.exists():
+        marker.unlink()
     if not (root / "frontend" / "package-lock.json").is_file():
         raise BootstrapError("所选仓库缺少 ReDawnUI frontend/package-lock.json")
-    log("构建 ReDawnUI，首次运行或前端源码变化时会执行 npm ci")
+    log("在私有目录构建 ReDawnUI，不改写后端仓库的已跟踪前端产物")
+    # Merge on retry, keeping npm's cached tree. The source hash selects a new
+    # directory for additions/removals, so old files cannot leak across versions.
+    shutil.copytree(root / "frontend", source, dirs_exist_ok=True,
+                    ignore=shutil.ignore_patterns("node_modules", "dist", ".git", ".cache", "*.tsbuildinfo"))
     environment = child_environment(python)
-    run(["npm", "ci", "--include=dev", "--no-audit", "--no-fund"], root / "frontend", environment)
-    run(["npm", "run", "build"], root / "frontend", environment)
-    if not (root / "frontend" / "dist" / "index.html").is_file():
+    run(["npm", "ci", "--include=dev", "--no-audit", "--no-fund"], source, environment)
+    run(["npm", "run", "build"], source, environment)
+    if not (dist / "index.html").is_file():
         raise BootstrapError("前端构建没有生成 dist/index.html")
-    atomic_text(marker, current + "\n")
+    atomic_text(marker, "ready\n")
+    return dist
 
 
 @contextlib.contextmanager
@@ -334,7 +314,7 @@ def main(arguments=None):
             if not (root / "gui.py").is_file():
                 raise BootstrapError("当前目录没有 gui.py")
             python = prepare_runtime(root, state)
-            prepare_frontend(root, state, python)
+            frontend = prepare_frontend(root, state, python)
             command = [str(python), "-u", str(HERE / "headless.py")]
             password = os.environ.get("ALAS_WEBUI_PASSWORD", "")
             password_file = os.environ.get("ALAS_WEBUI_PASSWORD_FILE", "")
@@ -342,6 +322,7 @@ def main(arguments=None):
                 password = Path(password_file).read_text(encoding="utf-8").rstrip("\r\n")
             command.extend(arguments)
             environment = child_environment(python)
+            environment["ALAS_FRONTEND_DIR"] = str(frontend)
             environment.pop("ALAS_WEBUI_PASSWORD", None)
             environment.pop("ALAS_WEBUI_PASSWORD_FILE", None)
             if password:

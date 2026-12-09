@@ -72,8 +72,7 @@ fn candidates(root: &Path) -> Vec<PathBuf> {
     // 便携运行库：用户可把现成 Python 环境（含依赖）放到启动器数据目录下的 toolkit，
     // 与源码目录隔离，随 exe 一起分发。
     paths.push(repository::data_dir().join("toolkit/python.exe"));
-    #[cfg(windows)]
-    paths.push(PathBuf::from(r"D:\AzurLaneAutoScript\toolkit\python.exe"));
+
     paths.extend(components::find_on_path(if cfg!(windows) { "python.exe" } else { "python3" }));
     let mut unique = std::collections::HashSet::new();
     paths.retain(|path| path.is_file() && unique.insert(path.clone()));

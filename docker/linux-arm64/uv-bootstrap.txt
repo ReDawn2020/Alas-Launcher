@@ -1,0 +1,2 @@
+# Official Linux ARM64 uv wheel, pinned with the same digest as the launcher.
+uv==0.13.5 --hash=sha256:2386c2dc9b59fc1d39b1c500e4319d71d3268232eb3b38e29cd6775d6269e8d4
