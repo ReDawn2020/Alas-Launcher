@@ -51,6 +51,45 @@ pub struct Preferences {
     pub python_source: PythonSource,
     pub nodejs_source: NodejsSource,
     pub pypi_source: PypiSource,
+    /// 是否启用本地代理。仅当为 `true` 且填有有效地址时，工具/依赖下载与
+    /// Git/conda/pip 子进程才经代理访问外网；关闭或留空则直连。
+    pub use_proxy: bool,
+    /// 可选本地代理（如 `http://127.0.0.1:10809`）。仅保存代理地址本身，
+    /// 不包含任何凭据，也不进日志。
+    pub proxy: Option<String>,
+}
+
+impl Preferences {
+    /// 校验并规范化代理地址：只接受 http/https 或 socks5 的 host:port 形式。
+    /// 拒绝内嵌用户名密码、控制字符与过长内容，返回 `Err` 供设置保存时拒绝。
+    pub fn validate_proxy(&self) -> Result<(), String> {
+        let Some(proxy) = self.proxy.as_deref().map(str::trim) else { return Ok(()); };
+        if proxy.is_empty() {
+            return Ok(());
+        }
+        if proxy.len() > 256 || proxy.chars().any(char::is_control) {
+            return Err("代理地址无效".to_string());
+        }
+        let parsed = reqwest::Url::parse(proxy).map_err(|_| "代理地址格式不正确".to_string())?;
+        if !matches!(parsed.scheme(), "http" | "https" | "socks5" | "socks5h") {
+            return Err("代理协议仅支持 http/https/socks5".to_string());
+        }
+        if parsed.username() != "" || parsed.password().is_some() {
+            return Err("代理地址不应包含用户名或密码".to_string());
+        }
+        if parsed.host_str().is_none() {
+            return Err("代理地址缺少服务器名称".to_string());
+        }
+        Ok(())
+    }
+
+    /// 返回启用且填写后的规范化代理地址（开关关闭或留空均视为直连）。
+    pub fn normalized_proxy(&self) -> Option<String> {
+        if !self.use_proxy { return None; }
+        let proxy = self.proxy.as_deref().map(str::trim)?;
+        if proxy.is_empty() { return None; }
+        Some(proxy.trim_end_matches('/').to_owned())
+    }
 }
 
 fn china_environment(locale: &str, timezone: &str) -> bool {

@@ -6,9 +6,9 @@ identifier = "allow-launcher-control"
 description = "Manage the service, deployment, updates and settings from the local launcher window."
 commands.allow = [
   "launcher_start", "launcher_deploy", "launcher_stop", "launcher_repair",
-  "launcher_check_update", "launcher_install_update", "launcher_open_webui",
+  "repository_get", "repository_set", "launcher_open_webui",
   "launcher_cancel_and_exit", "launcher_cancel", "launcher_back", "settings_set",
-  "settings_open_mirror_chyan", "pick_background_file",
+  "pick_background_file", "download_log_archive", "prompt_log_archive_path",
 ]
 
 [[permission]]
@@ -26,7 +26,7 @@ identifier = "allow-window-bridge"
 description = "Keep the window and file commands used by React pages and the backend title bar."
 commands.allow = [
   "save_as", "download_today_gui_log", "download_today_launcher_log",
-  "download_log_archive", "prompt_log_archive_path", "window_hide",
+  "window_hide",
   "window_minimize", "window_toggle_maximize", "window_close",
   "window_exit_application", "window_start_dragging", "window_is_maximized",
 ]

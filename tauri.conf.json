@@ -1,24 +1,26 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "AzurPilot",
-  "version": "3.1.4",
-  "identifier": "moe.taiho.azurpilot",
+  "productName": "ALAS++",
+  "version": "3.1.4-redawn.1",
+  "identifier": "local.redawn.alaslauncher",
   "app": {
     "withGlobalTauri": true,
     "security": {
       "assetProtocol": {
         "enable": true,
-        "scope": ["$DATA/AzurPilot/backgrounds/**"]
+        "scope": [
+          "$DATA/AzurPilot/backgrounds/**"
+        ]
       }
     },
     "windows": [
       {
         "label": "main",
-        "title": "AzurPilot",
+        "title": "ALAS++",
         "width": 1280,
         "height": 880,
         "resizable": true,
-        "additionalBrowserArgs": "--enable-features=msWebView2EnableDraggableRegions --disable-features=ElasticOverscroll,msWebOOUI,msPdfOOUI,msSmartScreenProtection --no-proxy-server --autoplay-policy=no-user-gesture-required",
+        "additionalBrowserArgs": "--enable-features=msWebView2EnableDraggableRegions --disable-features=ElasticOverscroll,msWebOOUI,msPdfOOUI,msSmartScreenProtection --no-proxy-server",
         "url": "about:blank",
         "userAgent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) AzurPilot/__AZURPILOT_VERSION__ Chrome/144.0.7559.60 Electron/40.0.0 Safari/537.36",
         "acceptFirstMouse": true,
@@ -27,12 +29,12 @@
       },
       {
         "label": "launcher",
-        "title": "AzurPilot",
+        "title": "ALAS++",
         "width": 1100,
         "height": 700,
         "resizable": true,
         "decorations": false,
-        "additionalBrowserArgs": "--enable-features=msWebView2EnableDraggableRegions --disable-features=ElasticOverscroll,msWebOOUI,msPdfOOUI,msSmartScreenProtection --no-proxy-server --autoplay-policy=no-user-gesture-required",
+        "additionalBrowserArgs": "--enable-features=msWebView2EnableDraggableRegions --disable-features=ElasticOverscroll,msWebOOUI,msPdfOOUI,msSmartScreenProtection --no-proxy-server",
         "url": "index.html",
         "userAgent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) AzurPilot/__AZURPILOT_VERSION__ Chrome/144.0.7559.60 Electron/40.0.0 Safari/537.36",
         "acceptFirstMouse": true,

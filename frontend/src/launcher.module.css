@@ -714,6 +714,16 @@ body {
   font-size: 12px;
   color: var(--text-2);
 }
+.repositoryHint {
+  margin: 8px 2px;
+  color: var(--text-2);
+  font-size: 12px;
+  line-height: 1.5;
+}
+.repositoryForm { display: grid; gap: 12px; padding: 8px 2px 16px; }
+.repositoryField { display: grid; gap: 6px; font-size: 13px; color: var(--text-1); }
+.repositoryActions { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 12px; }
+.repositoryActions [role="status"] { color: var(--text-2); font-size: 12px; }
 .settingsRows {
   display: grid;
   gap: 0;

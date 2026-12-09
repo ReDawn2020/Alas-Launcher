@@ -2,7 +2,7 @@
 // WinUI 3 / Fluent 2 look via official @fluentui/react-components; layout
 // tokens (Mica backdrop, hero ramp, spacing) stay in launcher.module.css.
 // One primary action per state, all state logic identical to before.
-import { useEffect, useMemo, useRef, useState, type ComponentType } from "react";
+import { useEffect, useMemo, useState, type ComponentType } from "react";
 import { Button, Spinner } from "@fluentui/react-components";
 import { convertFileSrc } from "@tauri-apps/api/core";
 import {
@@ -24,7 +24,7 @@ import {
 } from "@fluentui/react-icons";
 import { command, getContext, native, SETTINGS_CHANGED_EVENT, subscribe } from "./bridge";
 import { translator, type Key } from "./i18n";
-import { acceptSnapshot, busy, type Context, type LauncherSettings, type Snapshot } from "./types";
+import { acceptSnapshot, busy, displayPhase, type Context, type LauncherSettings, type Snapshot } from "./types";
 
 // 启动阶段在取消按钮上方轮播的小贴士，第一条是双击取消说明。
 const TIP_KEYS: Key[] = Array.from({ length: 2 }, (_, index) => `tip_${index}` as Key);
@@ -32,7 +32,6 @@ const TIP_INTERVAL_MS = 2000;
 import { Confirm } from "./Confirm";
 import { ErrorDialog } from "./ErrorDialog";
 import { SettingsDialog } from "./SettingsDialog";
-import background from "../../bg/bg.mp4";
 import backgroundPoster from "../../bg/loading.webp";
 import styles from "./launcher.module.css";
 
@@ -40,8 +39,6 @@ const mainIcons: Record<string, ComponentType> = {
   launcher_start: Play16Filled,
   launcher_deploy: ArrowDownload16Regular,
   launcher_open_webui: Open16Filled,
-  launcher_install_update: ArrowClockwise16Filled,
-  launcher_check_update: ArrowClockwise16Filled,
   launcher_repair: Wrench16Filled,
   retry_backend_connection: ArrowClockwise16Filled,
 };
@@ -51,6 +48,7 @@ export function App({ defaultAccentColor = "#4cc2ff" }: { defaultAccentColor?: s
     locale: "zh-CN",
     version: "",
     platform: "windows",
+    repositoryConfigured: true,
   });
   const [state, setState] = useState<Snapshot | null>(null);
   const [dialog, setDialog] = useState<"repair" | "close" | null>(null);
@@ -61,25 +59,12 @@ export function App({ defaultAccentColor = "#4cc2ff" }: { defaultAccentColor?: s
   const [tipIndex, setTipIndex] = useState(0);
   const [errorDialogOpen, setErrorDialogOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
-  const video = useRef<HTMLVideoElement>(null);
   const [localeOverride, setLocaleOverride] = useState<string | null>(null);
   const [reducedMotion, setReducedMotion] = useState(false);
-  const [audioEnabled, setAudioEnabled] = useState(false);
-  const [disableBackgroundVideo, setDisableBackgroundVideo] = useState(false);
   const [customBackgroundImage, setCustomBackgroundImage] = useState<string | null>(null);
-  const [customBackgroundVideo, setCustomBackgroundVideo] = useState(() => ({
-    path: null as string | null,
-    revision: Date.now(),
-  }));
-  const [failedVideoSrc, setFailedVideoSrc] = useState<string | null>(null);
-  const [systemReducedMotion, setSystemReducedMotion] = useState(false);
-  const customVideoSrc = native && customBackgroundVideo.path
-    ? `${convertFileSrc(customBackgroundVideo.path)}?v=${customBackgroundVideo.revision}`
-    : null;
-  const videoFailed = customVideoSrc !== null && customVideoSrc === failedVideoSrc;
-  const videoSrc = !videoFailed && customVideoSrc ? customVideoSrc : background;
+  const [backgroundRevision, setBackgroundRevision] = useState(0);
   const posterSrc = native && customBackgroundImage
-    ? convertFileSrc(customBackgroundImage)
+    ? `${convertFileSrc(customBackgroundImage)}?v=${backgroundRevision}`
     : backgroundPoster;
   const t = useMemo(
     () => translator(localeOverride ?? context.locale),
@@ -94,23 +79,20 @@ export function App({ defaultAccentColor = "#4cc2ff" }: { defaultAccentColor?: s
         if (!disposed) {
           setContext(c);
           document.documentElement.lang = c.locale;
+          // 首次启动且尚未配置仓库时，自动打开设置窗口引导填写地址与分支。
+          if (c.repositoryConfigured === false) setSettingsOpen(true);
         }
       })
       .catch((e) => setBridgeError(String(e)));
-    // 语言偏好（设置里选定的 UI 语言）覆盖系统语言；同时恢复动效与音频偏好。
+    // 恢复语言、动效和静态背景；成功保存后重新读取偏好。
     const loadSettings = () => {
       command<LauncherSettings>("settings_get")
         .then((s) => {
           if (disposed) return;
-          if (s?.language) setLocaleOverride(s.language);
+          setLocaleOverride(s?.language ?? null);
           setReducedMotion(!!s?.reducedMotion);
-          setAudioEnabled(!!s?.audioEnabled);
-          setDisableBackgroundVideo(!!s?.disableBackgroundVideo);
           setCustomBackgroundImage(s?.customBackgroundImage ?? null);
-          setCustomBackgroundVideo((current) => ({
-            ...current,
-            path: s?.customBackgroundVideo ?? null,
-          }));
+          setBackgroundRevision((revision) => revision + 1);
         })
         .catch(() => {
           /* 设置读取失败时沿用系统语言与默认偏好 */
@@ -141,29 +123,6 @@ export function App({ defaultAccentColor = "#4cc2ff" }: { defaultAccentColor?: s
       cleanup?.();
     };
   }, []);
-  // Rust 将窗口隐藏/最小化同步到 WebView，触发 visibilitychange 暂停视频；
-  // 系统或设置任一开启“减弱动态效果”时，即使恢复窗口也保持暂停。
-  // 视频持续可见播放会让 WebView2 持有显示器唤醒锁，导致系统无法息屏。
-  // 静音状态由设置的音频开关驱动（默认静音；React 的 muted 属性对
-  // video 元素不可靠，必须直接写 property）。
-  useEffect(() => {
-    const motion = matchMedia("(prefers-reduced-motion: reduce)");
-    const sync = () => {
-      setSystemReducedMotion(motion.matches);
-      const element = video.current;
-      if (!element) return;
-      element.muted = !audioEnabled;
-      if (document.hidden || motion.matches || reducedMotion) element.pause();
-      else void element.play().catch(() => {});
-    };
-    sync();
-    document.addEventListener("visibilitychange", sync);
-    motion.addEventListener("change", sync);
-    return () => {
-      document.removeEventListener("visibilitychange", sync);
-      motion.removeEventListener("change", sync);
-    };
-  }, [reducedMotion, audioEnabled, disableBackgroundVideo, videoSrc]);
   // CSS 动画（步骤文字淡入、进度填充过渡）随设置一并停用。
   useEffect(() => {
     document.documentElement.classList.toggle("reduced-motion", reducedMotion);
@@ -232,41 +191,23 @@ export function App({ defaultAccentColor = "#4cc2ff" }: { defaultAccentColor?: s
       setPending(false);
     }
   };
-  const phase = state?.phase ?? "checking";
+  const phase = displayPhase(state?.phase);
   const active = !!state && busy(state);
   const error = state?.error;
   // 连接错误整页收敛为单个报错弹窗（ConnectionDialog），不再走通用错误弹窗。
   const shownError = connection ? null : error || actionError || bridgeError;
-  const mainAction = state?.can_update
-      ? "launcher_install_update"
-      : phase === "error" && state?.operation === "check"
-        ? "launcher_check_update"
-        : state?.backend_running
-          ? "launcher_open_webui"
-          : phase === "error" && state?.operation === "repair"
-            ? "launcher_repair"
-            : state?.deployment_required
-              ? "launcher_deploy"
-              : "launcher_start";
-  const mainLabel = state?.can_update
-      ? "update"
-      : phase === "error" && state?.operation === "check"
-        ? "retry_check"
-        : state?.backend_running
-          ? "open_webui"
-          : phase === "error" && state?.operation === "repair"
-            ? "retry_repair"
-            : state?.deployment_required
-              ? "deploy"
-              : phase === "error"
-              ? "retry_start"
-              : "start";
+  const mainAction = state?.backend_running
+    ? "launcher_open_webui"
+    : phase === "error" && state?.operation === "repair"
+      ? "launcher_repair"
+      : state?.deployment_required ? "launcher_deploy" : "launcher_start";
+  const mainLabel = state?.backend_running
+    ? "open_webui"
+    : phase === "error" && state?.operation === "repair"
+      ? "retry_repair"
+      : state?.deployment_required ? "deploy" : phase === "error" ? "retry_start" : "start";
   const canAct =
-    state?.can_update ||
-    (state?.backend_running && phase === "running") ||
-    state?.can_start ||
-    state?.can_deploy ||
-    (phase === "error" && state?.can_check) ||
+    (state?.backend_running && phase === "running") || state?.can_start || state?.can_deploy ||
     (mainAction === "launcher_repair" && state?.can_repair);
   const handleMain = () =>
     mainAction === "launcher_repair"
@@ -279,7 +220,6 @@ export function App({ defaultAccentColor = "#4cc2ff" }: { defaultAccentColor?: s
     !connection &&
     !active &&
     !shownError &&
-    !state?.update_version &&
     !state?.backend_running;
   // 任务进行中同样收起面板：右下角大按钮以转圈与轮播文字表达进度。
   const launching = active && !connection && !error;
@@ -324,11 +264,7 @@ export function App({ defaultAccentColor = "#4cc2ff" }: { defaultAccentColor?: s
         ? t("repair_failed")
         : state.operation === "deploy"
           ? t("deploy_failed")
-          : state.operation === "update"
-            ? t("update_failed")
-            : state.operation === "check"
-              ? t("check_failed")
-              : t("launch_failed"));
+          : t("launch_failed"));
   const handleLaunchClick = () => {
     if (armCancel) {
       setArmCancel(false);
@@ -339,23 +275,8 @@ export function App({ defaultAccentColor = "#4cc2ff" }: { defaultAccentColor?: s
   };
   return (
     <div className={styles.shell}>
-      {disableBackgroundVideo ? (
-        <img className={styles.backgroundStill}
-          src={posterSrc}
-          alt="" aria-hidden="true" />
-      ) : (
-        <video
-          ref={video}
-          className={styles.background}
-          src={videoSrc}
-          poster={videoSrc === background ? posterSrc : undefined}
-          preload="auto"
-          onError={videoSrc === customVideoSrc ? () => setFailedVideoSrc(videoSrc) : undefined}
-          loop
-          playsInline
-          aria-hidden="true"
-        />
-      )}
+      <img className={styles.backgroundStill} src={posterSrc} alt="" aria-hidden="true"
+        onError={(event) => { event.currentTarget.src = backgroundPoster; }} />
       <div className={styles.shade} />
       {!connection && (
         <>
@@ -377,7 +298,7 @@ export function App({ defaultAccentColor = "#4cc2ff" }: { defaultAccentColor?: s
           <div className={styles.brand}>
             <img className={styles.logo} src="/icon.png" alt="" />
             <span className={styles.wordmark}>
-              Azur<span>Pilot</span>
+              ALAS<span>++</span>
             </span>
             <span className={styles.brandVersion}>{context.version}</span>
           </div>
@@ -446,16 +367,14 @@ export function App({ defaultAccentColor = "#4cc2ff" }: { defaultAccentColor?: s
               </Button>
             </div>
             <div className={styles.launchStack}>
-              {launching && (phase === "updating" && state?.progress?.detail ? (
-                <p className={styles.updateNotes}>{state.progress.detail}</p>
-              ) : (
+              {launching && (
                 <span className={styles.launchHint} aria-hidden="true">
                   <Info16Regular fontSize={14} />
                   <span key={tipIndex} className={styles.launchTip}>
                     {t(TIP_KEYS[tipIndex])}
                   </span>
                 </span>
-              ))}
+              )}
               <div className={styles.launchAnchor}>
               <Button
               appearance="primary"
@@ -503,20 +422,10 @@ export function App({ defaultAccentColor = "#4cc2ff" }: { defaultAccentColor?: s
         ) : (
           <div className={styles.bottomStack}>
           <section className={styles.panel} aria-label={t("status")}>
-            {state?.update_version && (
-              <>
-                <p className={styles.taskDetail}>
-                  {t("update_hint", { version: state.update_version })}
-                </p>
-                {state.update_notes && (
-                  <p className={styles.updateNotes}>{state.update_notes}</p>
-                )}
-              </>
-            )}
-            {!active && !error && !state?.update_version && state?.message && (
+            {!active && !error && state?.message && (
               <p className={styles.taskDetail}>{state.message}</p>
             )}
-            {!active && !error && !state?.update_version && !state?.message && !state?.backend_running && (
+            {!active && !error && !state?.message && !state?.backend_running && (
               <p className={styles.taskDetail}>
                 {t(state?.deployment_required ? "deploy_hint" : "start_hint")}
               </p>
@@ -559,9 +468,7 @@ export function App({ defaultAccentColor = "#4cc2ff" }: { defaultAccentColor?: s
                 >
                   {t("export_log")}
                 </Button>
-                {(phase === "error" &&
-                    state?.operation !== "check" &&
-                    state?.operation !== "update") && (
+                {phase === "error" && (
                   <Button
                     appearance="transparent"
                     size="small"
@@ -656,9 +563,14 @@ export function App({ defaultAccentColor = "#4cc2ff" }: { defaultAccentColor?: s
         <SettingsDialog
           title={t("settings")}
           interfaceGroupLabel={t("settings_group_interface")}
-          updateGroupLabel={t("settings_group_update")}
           sourcesGroupLabel={t("settings_group_sources")}
           startupGroupLabel={t("settings_group_startup")}
+          repositoryGroupLabel={t("settings_group_repository")}
+          repositoryUrlLabel={t("settings_repository_url")}
+          repositoryBranchLabel={t("settings_repository_branch")}
+          repositoryHint={t("settings_repository_hint")}
+          repositorySaveLabel={t("settings_repository_save")}
+          repositorySavedLabel={t("settings_repository_saved")}
           sourceLabels={{ download: t("settings_download_source"), python: t("settings_python_source"), nodejs: t("settings_nodejs_source"), pypi: t("settings_pypi_source"),  auto: t("source_auto"), official: t("source_official"), cnb: t("source_cnb"), github: t("source_github"), nju: t("source_nju"), ustc: t("source_ustc"), npmmirror: t("source_npmmirror"), aliyun: t("source_aliyun"), astral: t("source_astral"), pypi_name: t("source_pypi"), tsinghua: t("source_tsinghua"), tencent: t("source_tencent"), huawei: t("source_huawei") }}
           platform={context.platform}
           languageLabel={t("settings_language")}
@@ -666,58 +578,26 @@ export function App({ defaultAccentColor = "#4cc2ff" }: { defaultAccentColor?: s
           accentColorLabel={t("settings_accent_color")}
           defaultAccentColor={defaultAccentColor}
           customBackgroundImageLabel={t("settings_custom_background_image")}
-          customBackgroundVideoLabel={t("settings_custom_background_video")}
-          backgroundVideoStatus={videoFailed
-            ? t("settings_background_video_failed")
-            : customVideoSrc && !disableBackgroundVideo && (reducedMotion || systemReducedMotion)
-              ? t("settings_background_video_paused")
-              : undefined}
           selectFileLabel={t("settings_select_file")}
           clearLabel={t("settings_clear")}
           resetLabel={t("settings_reset")}
           applyLabel={t("settings_apply")}
           cancelLabel={t("cancel")}
-          updateChannelLabel={t("settings_update_channel")}
-          channelStableLabel={t("channel_stable")}
-          channelCanaryLabel={t("channel_canary")}
-          updateSourceLabel={t("settings_update_source")}
-          updateSourceLabels={{
-            auto: t("update_source_auto"),
-            official: t("update_source_official"),
-            github: t("update_source_github"),
-            cloudflare: t("update_source_cloudflare"),
-            cnb: t("update_source_cnb"),
-            gitcode: t("update_source_gitcode"),
-            mirrorchyan: t("update_source_mirror_chyan"),
-          }}
-          useMirrorChyanLabel={t("settings_use_mirror_chyan")}
-          mirrorChyanCdkLabel={t("settings_mirror_chyan_cdk")}
-          mirrorChyanCdkPlaceholder={t("settings_mirror_chyan_cdk_placeholder")}
-          mirrorChyanWebsiteLabel={t("settings_mirror_chyan_website")}
           launchOnStartupLabel={t("settings_launch_on_startup")}
           autoStartServiceLabel={t("settings_auto_start_service")}
           keepWebviewOnTrayLabel={t("settings_keep_webview_tray")}
           reducedMotionLabel={t("settings_reduced_motion")}
-          disableBackgroundVideoLabel={t("settings_disable_background_video")}
           preventSleepLabel={t("settings_prevent_sleep")}
-          audioEnabledLabel={t("settings_audio")}
-          skipUpdateLabel={t("settings_skip_update")}
           closeLabel={t("close")}
           unsupportedLabel={t("not_supported")}
+          useProxyLabel={t("settings_use_proxy")}
+          proxyLabel={t("settings_proxy")}
+          proxyPlaceholder={t("settings_proxy_placeholder")}
           onLanguageChange={(locale) => {
             setLocaleOverride(locale);
             document.documentElement.lang = locale ?? context.locale;
           }}
           onReducedMotionChange={setReducedMotion}
-          onAudioChange={setAudioEnabled}
-          onDisableBackgroundVideoChange={setDisableBackgroundVideo}
-          onCustomBackgroundVideoChange={(path) => {
-            // 同格式文件共用保存路径，每次选择仍需重新加载媒体。
-            setCustomBackgroundVideo(({ revision }) => ({
-              path,
-              revision: Math.max(Date.now(), revision + 1),
-            }));
-          }}
           onClose={() => setSettingsOpen(false)}
         />
       )}
@@ -738,7 +618,7 @@ function LaunchActivity({
   const text =
     state?.phase === "cancelling"
       ? t("cancelling")
-      : state?.progress?.title ?? (state ? t(state.phase) : "");
+      : state?.progress?.title ?? (state ? t(displayPhase(state.phase)) : "");
   if (!text) return null;
   return (
     <span className={styles.launchText} key={text}>

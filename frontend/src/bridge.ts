@@ -5,7 +5,10 @@ import {
   type Context,
   type Snapshot,
   type Phase,
+  type LauncherSettings,
+  type RepositorySettings,
 } from "./types";
+import { resolveSettings } from "./settings";
 
 export const native = "__TAURI_INTERNALS__" in window;
 /** 设置保存成功后在页面内广播，供主题与背景等全局偏好即时刷新。 */
@@ -32,7 +35,7 @@ let simulated: Snapshot = {
   can_deploy: false,
   can_repair: true,
   can_stop: false,
-  can_check: true,
+  can_check: false,
   can_update: false,
   can_cancel: false,
 };
@@ -49,7 +52,6 @@ if (preview && scenario) {
       repair: "repairing",
       error: "error",
       running: "running",
-      update: "update_available",
     } as Record<string, Phase>
   )[scenario];
   if (phase)
@@ -62,10 +64,10 @@ if (preview && scenario) {
       can_repair: phase === "error",
       can_stop: phase === "running",
       can_check: false,
-      can_update: phase === "update_available",
+      can_update: false,
       can_cancel: phase === "starting" || phase === "repairing",
-      update_version: phase === "update_available" ? "3.0.0" : null,
-      update_notes: phase === "update_available" ? "示例：修复若干问题并提升稳定性。" : null,
+      update_version: null,
+      update_notes: null,
       error:
         phase === "error"
           ? "Failed to connect to the local service.\nConnection refused: 127.0.0.1:22267"
@@ -88,17 +90,30 @@ if (preview && scenario) {
         : null,
     };
 }
+let previewSettings = resolveSettings();
+let previewRepository: RepositorySettings = { url: "https://example.com/alas.git", branch: "ReDawnUI" };
 let previewListener: ((state: Snapshot) => void) | undefined;
 export async function command<T = void>(
   name: string,
   args?: Record<string, unknown>,
 ): Promise<T> {
   if (!preview) return invoke<T>(name, args);
+  if (name === "settings_get") return previewSettings as T;
+  if (name === "settings_set") {
+    previewSettings = resolveSettings(args?.settings as LauncherSettings);
+    return previewSettings as T;
+  }
+  if (name === "repository_get") return previewRepository as T;
+  if (name === "repository_set") {
+    previewRepository = { ...(args?.repository as RepositorySettings) };
+    return previewRepository as T;
+  }
   if (name === "launcher_context")
     return {
       locale: new URLSearchParams(location.search).get("lang") ?? "zh-CN",
       version: "3.0.2",
       platform: "windows",
+      repositoryConfigured: true,
     } as T;
   if (name === "launcher_snapshot") return simulated as T;
   if (name === "launcher_start")
@@ -120,7 +135,7 @@ export async function command<T = void>(
     setTimeout(() => {
       simulated = {
         ...simulated, phase: "idle", operation: "deploy", deployment_required: false,
-        can_start: true, can_deploy: false, can_repair: true, can_check: true, can_cancel: false, progress: null,
+        can_start: true, can_deploy: false, can_repair: true, can_check: false, can_cancel: false, progress: null,
       };
       previewListener?.({ ...simulated, sequence: ++simulated.sequence });
     }, 500);

@@ -74,12 +74,12 @@ function Root() {
   );
 }
 // 独立连接错误弹窗窗口（?window=connection 或 #/connection-dialog）加载
-// 专用组件树：整个窗口即报错弹窗，不渲染主页的视频背景与状态逻辑。
+// 专用组件树：整个窗口即报错弹窗，不渲染主页的背景与状态逻辑。
 const isConnectionDialogWindow =
   new URLSearchParams(location.search).get("window") === "connection" ||
   location.hash.startsWith("#/connection-dialog");
 // 托盘右键自绘菜单窗口（?view=tray）：整个窗口即一枚悬浮菜单，
-// 不渲染主页的视频背景与状态逻辑。
+// 不渲染主页的背景与状态逻辑。
 const isTrayMenuWindow =
   new URLSearchParams(location.search).get("view") === "tray";
 // 后端崩溃报告独立窗口（?window=crash）：人话摘要 + 可展开详情 + 下载日志。

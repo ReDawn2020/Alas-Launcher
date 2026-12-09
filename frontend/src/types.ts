@@ -59,33 +59,40 @@ export interface Context {
   locale: string;
   version: string;
   platform: string;
+  /** 仓库是否已定位到 gui.py 或保存过仓库地址；false 时首页首次引导填写仓库。 */
+  repositoryConfigured: boolean;
 }
 export interface LauncherSettings {
   launchOnStartup: boolean;
   autoStartService: boolean;
   keepWebviewOnTray: boolean;
   reducedMotion: boolean;
-  disableBackgroundVideo: boolean;
   preventSleep: boolean;
-  audioEnabled: boolean;
-  skipUpdate: boolean;
-  updateChannel: "stable" | "canary";
-  updateSource: "auto" | "official" | "github" | "cloudflare" | "cnb" | "gitcode" | "mirrorchyan";
   language: string | null;
   accentColor: string | null;
   customBackgroundImage: string | null;
-  customBackgroundVideo: string | null;
   downloadSource: "auto" | "cnb" | "github";
   pythonSource: "auto" | "nju" | "ustc" | "npmmirror" | "aliyun" | "cnb" | "astral";
   nodejsSource: "auto" | "official" | "npmmirror" | "nju";
   pypiSource: "auto" | "pypi" | "tsinghua" | "ustc" | "aliyun" | "tencent" | "huawei" | "nju";
-  useMirrorChyan: boolean;
-  mirrorChyanCdk: string | null;
+  /** 是否启用本地代理；关闭时即使填了地址也直连。 */
+  useProxy: boolean;
+  /** 可选本地代理地址（如 http://127.0.0.1:10809），留空表示直连。 */
+  proxy: string | null;
 }
+export interface RepositorySettings {
+  url: string;
+  branch: string;
+}
+
+/** Legacy update fields may still arrive, but never control this UI. */
+export const displayPhase = (phase?: Phase) =>
+  phase === "checking" || phase === "updating" || phase === "update_available"
+    ? "idle"
+    : phase ?? "idle";
+
 export const busy = (s: Snapshot) =>
   [
-    "checking",
-    "updating",
     "deploying",
     "starting",
     "stopping",

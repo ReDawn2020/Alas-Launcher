@@ -65,7 +65,13 @@ impl Connection {
         socket
             .get_mut()
             .set_read_timeout(Some(Duration::from_millis(500)))?;
-        Ok(Self { socket, counter: 0 })
+        let mut connection = Self { socket, counter: 0 };
+        // 没有 Origin 只允许建立本机连接，不等于已通过访问密码认证。
+        let config = crate::backend::WebuiLaunchConfig::from_deploy_config(crate::setup::get_deploy_config().as_ref());
+        if let Some(password) = config.password {
+            connection.call("auth.login", json!({"password": password}))?;
+        }
+        Ok(connection)
     }
 
     fn recv_json(&mut self, deadline: Instant) -> Result<Value> {

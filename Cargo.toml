@@ -1,15 +1,18 @@
 [package]
 name = "azurpilot"
-version = "3.1.4"
+version = "3.1.4-redawn.1"
 description = "AzurPilot launcher built with Tauri"
 authors = ["Jianfeng Zhang <swordfeng123@gmail.com>", "茗 <152146621+wess09@users.noreply.github.com>"]
 edition = "2021"
+
+[[bin]]
+name = "ALASLauncher"
+path = "src/main.rs"
 
 [features]
 custom-protocol = ["tauri/custom-protocol"]
 
 [build-dependencies]
-base64 = "0.22.1"
 serde_json = "1"
 tauri-build = { version = "2", features = [] }
 
@@ -28,6 +31,7 @@ webpki-roots = "0.26"
 backon = { version = "1.6", default-features = false, features = ["std"] }
 httpdate = "1"
 sha2 = "0.10"
+sha1 = "0.10"
 rand = "0.8"
 dirs = "6"
 anyhow = "1"
@@ -56,12 +60,6 @@ http = "1"
 quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
 rcgen = "0.13"
 socket2 = "0.5"
-
-[package.metadata.azurpilot.time-bomb]
-enabled = false
-expires-at = "2026-05-28T05:00:00+08:00"
-network-time-url = "https://www.aliyun.com"
-message = "测试已结束，请安装正式版"
 
 [target.'cfg(unix)'.dependencies]
 nix = { version = "0.30", features = ["signal", "process"] }

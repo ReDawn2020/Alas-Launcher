@@ -9,7 +9,8 @@ import {
 } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { App } from "./App";
-import { acceptSnapshot, type LauncherSettings, type Snapshot } from "./types";
+import { acceptSnapshot, type LauncherSettings, type RepositorySettings, type Snapshot } from "./types";
+import { resolveSettings } from "./settings";
 import { translator, localeKeys } from "./i18n";
 import dictionaries from "virtual:launcher-locales";
 
@@ -41,10 +42,15 @@ const ready = (): Snapshot => ({
   can_deploy: false,
   can_repair: true,
   can_stop: false,
-  can_check: true,
+  can_check: false,
   can_update: false,
   can_cancel: false,
 });
+const repository = (): RepositorySettings => ({ url: "https://example.com/my-alas.git", branch: "ReDawnUI" });
+const defaultCommand = async (name: string) => {
+  if (name === "settings_get") return resolveSettings();
+  if (name === "repository_get") return repository();
+};
 vi.mock("./bridge", async (importOriginal) => ({
   SETTINGS_CHANGED_EVENT: (await importOriginal<typeof import("./bridge")>()).SETTINGS_CHANGED_EVENT,
   get native() { return bridge.native; },
@@ -60,27 +66,15 @@ vi.mock("./bridge", async (importOriginal) => ({
 }));
 beforeEach(() => {
   bridge.native = false;
-  bridge.command.mockReset().mockResolvedValue(undefined);
-  bridge.getContext.mockReset().mockResolvedValue({
-    locale: "en",
-    version: "2.2.5",
-    platform: "windows",
+  bridge.command.mockReset().mockImplementation(defaultCommand);
+  bridge.getContext.mockReset().mockResolvedValue({ locale: "en", version: "2.2.5", platform: "windows", repositoryConfigured: true });
+  window.matchMedia = vi.fn().mockReturnValue({
+    matches: true,
+    addEventListener() {},
+    removeEventListener() {},
   });
-  window.matchMedia = vi
-    .fn()
-    .mockReturnValue({
-      matches: true,
-      addEventListener() {},
-      removeEventListener() {},
-    });
-  HTMLDialogElement.prototype.showModal = function () {
-    this.setAttribute("open", "");
-  };
-  HTMLDialogElement.prototype.close = function () {
-    this.removeAttribute("open");
-  };
-  HTMLMediaElement.prototype.pause = vi.fn();
-  HTMLMediaElement.prototype.play = vi.fn().mockResolvedValue(undefined);
+  HTMLDialogElement.prototype.showModal = function () { this.setAttribute("open", ""); };
+  HTMLDialogElement.prototype.close = function () { this.removeAttribute("open"); };
 });
 afterEach(() => {
   cleanup();
@@ -90,8 +84,224 @@ const mount = async () => {
   render(<App />);
   await screen.findByRole("button", { name: /Run$/ });
 };
-const send = (s: Partial<Snapshot>) =>
-  act(() => bridge.receive({ ...ready(), sequence: 2, ...s }));
+const openSettings = async () => {
+  fireEvent.click(screen.getByRole("button", { name: "Settings" }));
+  await screen.findByRole("textbox", { name: "Repository URL" });
+};
+const send = (s: Partial<Snapshot>) => act(() => bridge.receive({ ...ready(), sequence: 2, ...s }));
+const mockSettings = (initial: LauncherSettings = resolveSettings()) => {
+  let settings = initial;
+  bridge.command.mockImplementation(async (name: string, args?: { settings?: LauncherSettings }) => {
+    if (name === "settings_set") settings = args!.settings!;
+    if (name === "settings_get" || name === "settings_set") return settings;
+    return defaultCommand(name);
+  });
+};
+
+describe("launcher settings", () => {
+  it("reports a settings save failure and rolls the switch back", async () => {
+    bridge.command.mockImplementation(async (name: string) => {
+      if (name === "settings_set") throw new Error("Settings permission denied");
+      return defaultCommand(name);
+    });
+    await mount();
+    await openSettings();
+    const toggle = screen.getByRole("switch", { name: "Start the service on launch" });
+    fireEvent.click(toggle);
+    expect(await screen.findByRole("alert")).toHaveProperty("textContent", "Error: Settings permission denied");
+    expect(toggle).toHaveProperty("checked", false);
+  });
+  it("does not replace unreadable saved settings with editable defaults", async () => {
+    await mount();
+    bridge.command.mockImplementation(async (name: string) => {
+      if (name === "settings_get") throw new Error("Cannot read saved settings");
+      return defaultCommand(name);
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Settings" }));
+    expect(await screen.findByRole("alert")).toHaveProperty("textContent", "Error: Cannot read saved settings");
+    expect(screen.queryByRole("switch", { name: "Start the service on launch" })).toBeNull();
+    expect(bridge.command.mock.calls.some(([name]) => name === "settings_set")).toBe(false);
+  });
+  it("saves only the supported settings contract and removes retired controls", async () => {
+    const legacy = { ...resolveSettings(), audioEnabled: true, customBackgroundVideo: "old.mp4", skipUpdate: true, updateChannel: "canary", useMirrorChyan: true, mirrorChyanCdk: "old" };
+    bridge.command.mockImplementation(async (name: string, args?: { settings: LauncherSettings }) => {
+      if (name === "settings_get") return legacy;
+      if (name === "settings_set") return args!.settings;
+      return defaultCommand(name);
+    });
+    await mount();
+    await openSettings();
+    for (const label of ["Play background music", "Disable background video", "Skip updates", "Use MirrorChyan for source updates"]) {
+      expect(screen.queryByRole("switch", { name: label })).toBeNull();
+    }
+    for (const label of ["Update channel", "Update download source"]) {
+      expect(screen.queryByRole("combobox", { name: label })).toBeNull();
+    }
+    expect(screen.queryByLabelText("Custom background video")).toBeNull();
+    expect(screen.queryByLabelText("MirrorChyan CDK")).toBeNull();
+    fireEvent.click(screen.getByRole("switch", { name: "Start the service on launch" }));
+    await waitFor(() => expect(bridge.command).toHaveBeenCalledWith("settings_set", { settings: { ...resolveSettings(), autoStartService: true } }));
+  });
+  it("saves named mirrors without showing URL paths", async () => {
+    mockSettings();
+    await mount();
+    await openSettings();
+    fireEvent.click(screen.getByRole("combobox", { name: "Python source" }));
+    const options = await screen.findAllByRole("option");
+    expect(options.every(option => !option.textContent?.includes("http"))).toBe(true);
+    fireEvent.click(screen.getByRole("option", { name: "Taobao mirror" }));
+    await waitFor(() => expect(bridge.command).toHaveBeenCalledWith("settings_set", { settings: { ...resolveSettings(), pythonSource: "npmmirror" } }));
+  });
+  it("saves the Node.js mirror independently and restores it after remounting", async () => {
+    mockSettings(resolveSettings({ pythonSource: "npmmirror" }));
+    await mount();
+    await openSettings();
+    fireEvent.click(screen.getByRole("combobox", { name: "Node.js source" }));
+    expect((await screen.findAllByRole("option")).map(option => option.textContent)).toEqual(["Auto", "Taobao mirror", "Nanjing University", "Official source"]);
+    fireEvent.click(screen.getByRole("option", { name: "Nanjing University" }));
+    await waitFor(() => expect(bridge.command).toHaveBeenCalledWith("settings_set", { settings: { ...resolveSettings(), nodejsSource: "nju", pythonSource: "npmmirror" } }));
+    cleanup();
+    await mount();
+    await openSettings();
+    expect(screen.getByRole("combobox", { name: "Node.js source" }).textContent).toContain("Nanjing University");
+  });
+  it("saves reduced motion and sleep prevention independently", async () => {
+    mockSettings();
+    await mount();
+    await openSettings();
+    fireEvent.click(screen.getByRole("switch", { name: "Reduce motion" }));
+    await waitFor(() => expect(document.documentElement.classList.contains("reduced-motion")).toBe(true));
+    fireEvent.click(screen.getByRole("switch", { name: "Prevent automatic sleep" }));
+    await waitFor(() => expect(bridge.command).toHaveBeenCalledWith("settings_set", { settings: { ...resolveSettings(), reducedMotion: true, preventSleep: true } }));
+  });
+  it("keeps all five language choices", async () => {
+    await mount();
+    await openSettings();
+    fireEvent.click(screen.getByRole("combobox", { name: "Language" }));
+    expect((await screen.findAllByRole("option")).map(option => option.textContent)).toEqual([
+      "Follow system", "简体中文", "繁體中文", "日本語", "English", "猫娘语 (ฅ'ω'ฅ)",
+    ]);
+  });
+  it("accepts an accent color typed one character at a time", async () => {
+    mockSettings();
+    await mount();
+    await openSettings();
+    fireEvent.click(screen.getByRole("button", { name: "Accent color" }));
+    const input = await screen.findByRole("textbox", { name: "Accent color" });
+    const apply = screen.getByRole("button", { name: "Apply" });
+    fireEvent.change(input, { target: { value: "#f0" } });
+    expect(input).toHaveProperty("value", "#f0");
+    expect(apply).toHaveProperty("disabled", true);
+    fireEvent.change(input, { target: { value: "#F00707" } });
+    fireEvent.click(apply);
+    await waitFor(() => expect(bridge.command).toHaveBeenCalledWith("settings_set", { settings: { ...resolveSettings(), accentColor: "#f00707" } }));
+  });
+});
+
+describe("repository settings", () => {
+  it("loads the existing repository, saves only on confirmation, and never updates or starts it", async () => {
+    let saved = repository();
+    bridge.command.mockImplementation(async (name: string, args?: { repository: RepositorySettings }) => {
+      if (name === "repository_get") return saved;
+      if (name === "repository_set") { saved = args!.repository; return saved; }
+      return defaultCommand(name);
+    });
+    await mount();
+    await openSettings();
+    expect(screen.getByRole("textbox", { name: "Repository URL" })).toHaveProperty("value", saved.url);
+    const save = screen.getByRole("button", { name: "Save repository settings" });
+    expect(save).toHaveProperty("disabled", true);
+    fireEvent.change(screen.getByRole("textbox", { name: "Repository URL" }), { target: { value: " https://example.com/custom.git " } });
+    fireEvent.change(screen.getByRole("textbox", { name: "Branch" }), { target: { value: " custom-branch " } });
+    expect(bridge.command.mock.calls.some(([name]) => name === "repository_set")).toBe(false);
+    fireEvent.click(save);
+    await waitFor(() => expect(bridge.command).toHaveBeenCalledWith("repository_set", { repository: { url: "https://example.com/custom.git", branch: "custom-branch" } }));
+    expect(await screen.findByRole("status")).toHaveProperty("textContent", "Repository settings saved.");
+    expect(save).toHaveProperty("disabled", true);
+    expect(bridge.command.mock.calls.some(([name]) => /update|launcher_start|settings_set/.test(name))).toBe(false);
+    cleanup();
+    await mount();
+    await openSettings();
+    expect(screen.getByRole("textbox", { name: "Branch" })).toHaveProperty("value", "custom-branch");
+  });
+  it("keeps rejected repository edits available for correction and retry", async () => {
+    bridge.command.mockImplementation(async (name: string) => {
+      if (name === "repository_set") throw new Error("Invalid branch");
+      return defaultCommand(name);
+    });
+    await mount();
+    await openSettings();
+    const branch = screen.getByRole("textbox", { name: "Branch" });
+    const save = screen.getByRole("button", { name: "Save repository settings" });
+    fireEvent.change(branch, { target: { value: "bad branch" } });
+    fireEvent.click(save);
+    expect(await screen.findByRole("alert")).toHaveProperty("textContent", "Error: Invalid branch");
+    expect(branch).toHaveProperty("value", "bad branch");
+    expect(save).toHaveProperty("disabled", false);
+    fireEvent.change(branch, { target: { value: "" } });
+    expect(save).toHaveProperty("disabled", true);
+    expect(screen.queryByText("Repository settings saved.")).toBeNull();
+  });
+});
+
+describe("static background", () => {
+  const enableNativeAssets = () => {
+    bridge.native = true;
+    vi.stubGlobal("__TAURI_INTERNALS__", {
+      convertFileSrc: (filePath: string) => `http://asset.localhost/${encodeURIComponent(filePath)}`,
+    });
+  };
+  it("only renders a static built-in background without media elements", async () => {
+    await mount();
+    expect(document.querySelector("img[aria-hidden='true']")).toBeTruthy();
+    expect(document.querySelector("video, audio")).toBeNull();
+  });
+  it("persists an image selection, refreshes reused paths, and restores the built-in image on clear", async () => {
+    enableNativeAssets();
+    const path = "C:/backgrounds/custom.webp";
+    let settings = resolveSettings();
+    bridge.command.mockImplementation(async (name: string, args?: { settings: LauncherSettings }) => {
+      if (name === "pick_background_file") return path;
+      if (name === "settings_set") settings = args!.settings;
+      if (name === "settings_get" || name === "settings_set") return settings;
+      return defaultCommand(name);
+    });
+    await mount();
+    const background = document.querySelector<HTMLImageElement>("img[aria-hidden='true']")!;
+    const original = background.src;
+    await openSettings();
+    const choose = screen.getByText("Choose file", { selector: 'button[aria-label="Custom background image"]' });
+    fireEvent.click(choose);
+    await waitFor(() => expect(background.src).toContain(encodeURIComponent(path)));
+    expect(bridge.command).toHaveBeenCalledWith("pick_background_file", { kind: "image" });
+    const first = background.src;
+    fireEvent.click(choose);
+    await waitFor(() => expect(background.src).not.toBe(first));
+    const settingsDialog = screen.getByRole("alertdialog");
+    const menuButton = within(settingsDialog).getAllByRole("button", { name: "Custom background image" })
+      .find(button => button.hasAttribute("aria-haspopup"))!;
+    fireEvent.click(menuButton);
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Clear" }));
+    await waitFor(() => expect(settings.customBackgroundImage).toBeNull());
+    await waitFor(() => expect(background.src).toBe(original));
+    expect(document.querySelector("video, audio")).toBeNull();
+  });
+  it("keeps the saved static image when a new image fails to save", async () => {
+    enableNativeAssets();
+    const old = "C:/backgrounds/old.webp";
+    bridge.command.mockImplementation(async (name: string) => {
+      if (name === "settings_get") return resolveSettings({ customBackgroundImage: old });
+      if (name === "pick_background_file") return "C:/backgrounds/new.webp";
+      if (name === "settings_set") throw new Error("Cannot save image");
+      return defaultCommand(name);
+    });
+    await mount();
+    await openSettings();
+    fireEvent.click(screen.getByText("Choose file", { selector: 'button[aria-label="Custom background image"]' }));
+    expect(await screen.findByRole("alert")).toHaveProperty("textContent", "Error: Cannot save image");
+    expect(document.querySelector<HTMLImageElement>("img[aria-hidden='true']")!.src).toContain(encodeURIComponent(old));
+  });
+});
 
 describe("launcher actions", () => {
   it("keeps initialization errors visible after state pushes", async () => {
@@ -100,250 +310,6 @@ describe("launcher actions", () => {
     expect(await screen.findByText("Context permission denied")).toBeTruthy();
     await send({ sequence: 3 });
     expect(screen.getByText("Context permission denied")).toBeTruthy();
-  });
-  it("reports a settings save failure and rolls the switch back", async () => {
-    const settings = { launchOnStartup: false, autoStartService: false, keepWebviewOnTray: false, reducedMotion: false, preventSleep: false, audioEnabled: false, updateChannel: "stable", updateSource: "auto", language: null, downloadSource: "auto", pythonSource: "auto", pypiSource: "auto" };
-    bridge.command.mockImplementation(async (name: string) => {
-      if (name === "settings_get") return settings;
-      if (name === "settings_set") throw new Error("Settings permission denied");
-    });
-    await mount();
-    fireEvent.click(screen.getByRole("button", { name: "Settings" }));
-    const toggle = await screen.findByRole("switch", { name: "Start the service on launch" });
-    fireEvent.click(toggle);
-    expect(await screen.findByRole("alert")).toHaveProperty("textContent", "Error: Settings permission denied");
-    expect(toggle).toHaveProperty("checked", false);
-  });
-  it("saves named mirrors without showing URL paths", async () => {
-    const settings = { launchOnStartup: false, autoStartService: false, keepWebviewOnTray: false, reducedMotion: false, preventSleep: false, audioEnabled: false, updateChannel: "stable", updateSource: "auto", language: null, downloadSource: "auto", pythonSource: "auto", pypiSource: "auto" };
-    bridge.command.mockImplementation(async (name: string, args?: { settings: unknown }) => name === "settings_set" ? args?.settings : name === "settings_get" ? settings : undefined);
-    await mount();
-    fireEvent.click(screen.getByRole("button", { name: "Settings" }));
-    const python = await screen.findByRole("combobox", { name: "Python source" });
-    fireEvent.click(python);
-    const options = await screen.findAllByRole("option");
-    expect(options.every(option => !option.textContent?.includes("http"))).toBe(true);
-    fireEvent.click(screen.getByRole("option", { name: "Taobao mirror" }));
-    await waitFor(() => expect(bridge.command).toHaveBeenCalledWith("settings_set", { settings: { ...settings, pythonSource: "npmmirror" } }));
-  });
-  it("saves the Node.js mirror independently and restores it after restarting the launcher", async () => {
-    let settings = { launchOnStartup: false, autoStartService: false, keepWebviewOnTray: false, reducedMotion: false, preventSleep: false, audioEnabled: false, updateChannel: "stable", updateSource: "auto", language: null, downloadSource: "auto", pythonSource: "npmmirror", nodejsSource: "auto", pypiSource: "auto" };
-    bridge.command.mockImplementation(async (name: string, args?: { settings: typeof settings }) => {
-      if (name === "settings_set" && args) settings = args.settings;
-      return name === "settings_get" || name === "settings_set" ? settings : undefined;
-    });
-    await mount();
-    fireEvent.click(screen.getByRole("button", { name: "Settings" }));
-    fireEvent.click(await screen.findByRole("combobox", { name: "Node.js source" }));
-    const options = await screen.findAllByRole("option");
-    expect(options.map(option => option.textContent)).toEqual(["Auto", "Taobao mirror", "Nanjing University", "Official source"]);
-    fireEvent.click(screen.getByRole("option", { name: "Nanjing University" }));
-    await waitFor(() => expect(bridge.command).toHaveBeenCalledWith("settings_set", { settings: { ...settings, nodejsSource: "nju", pythonSource: "npmmirror" } }));
-    // 重挂载验证保存值，避免依赖 Fluent UI 关闭弹窗时在 jsdom 中异步恢复焦点。
-    cleanup();
-    await mount();
-    fireEvent.click(screen.getByRole("button", { name: "Settings" }));
-    const restored = await screen.findByRole("combobox", { name: "Node.js source" });
-    expect(restored.textContent).toContain("Nanjing University");
-  });
-  it("selects MirrorChyan for launcher updates independently of source updates", async () => {
-    const settings = { updateChannel: "stable", updateSource: "auto", useMirrorChyan: false, mirrorChyanCdk: "test-cdk" };
-    bridge.command.mockImplementation(async (name: string, args?: { settings: unknown }) => name === "settings_set" ? args?.settings : name === "settings_get" ? settings : undefined);
-    await mount();
-    fireEvent.click(screen.getByRole("button", { name: "Settings" }));
-    fireEvent.click(await screen.findByRole("combobox", { name: "Update download source" }));
-    fireEvent.click(await screen.findByRole("option", { name: "MirrorChyan (stable)" }));
-    await waitFor(() => expect(bridge.command).toHaveBeenCalledWith("settings_set", { settings: { ...settings, updateSource: "mirrorchyan" } }));
-    expect(screen.getByLabelText("MirrorChyan CDK")).toHaveProperty("type", "password");
-  });
-  it("shows the launcher update fallback reason", async () => {
-    await mount();
-    const detail = "The MirrorChyan CDK is invalid. Trying another download source.";
-    await send({
-      phase: "updating",
-      operation: "update",
-      progress: { title: "Launcher update", detail, subtitle: "", progress: 8, is_error: false, terminal: false, sequence: 1 },
-    });
-    expect(await screen.findByText(detail)).toBeTruthy();
-  });
-  it("pauses the background video when reduced motion is enabled", async () => {
-    const settings = { launchOnStartup: false, autoStartService: false, keepWebviewOnTray: false, reducedMotion: false, preventSleep: false, audioEnabled: false, updateChannel: "stable", updateSource: "auto", language: null, downloadSource: "auto", pythonSource: "auto", pypiSource: "auto" };
-    bridge.command.mockImplementation(async (name: string, args?: { settings: unknown }) => name === "settings_set" ? args?.settings : name === "settings_get" ? settings : undefined);
-    // 覆写系统偏好为“未减弱动态”，验证视频暂停完全由启动器设置驱动。
-    window.matchMedia = vi.fn().mockReturnValue({
-      matches: false,
-      addEventListener() {},
-      removeEventListener() {},
-    });
-    const pause = vi.fn();
-    HTMLMediaElement.prototype.pause = pause;
-    await mount();
-    expect(pause).not.toHaveBeenCalled();
-    fireEvent.click(screen.getByRole("button", { name: "Settings" }));
-    const toggle = await screen.findByRole("switch", { name: "Reduce motion" });
-    fireEvent.click(toggle);
-    await waitFor(() => expect(bridge.command).toHaveBeenCalledWith("settings_set", { settings: { ...settings, reducedMotion: true } }));
-    await waitFor(() => expect(pause).toHaveBeenCalled());
-    fireEvent.click(screen.getByRole("switch", { name: "Prevent automatic sleep" }));
-    await waitFor(() => expect(bridge.command).toHaveBeenCalledWith("settings_set", { settings: { ...settings, reducedMotion: true, preventSleep: true } }));
-  });
-  it("enables, plays and reloads the selected background video when the saved path is reused", async () => {
-    const path = "C:/backgrounds/background_video.mp4";
-    bridge.native = true;
-    vi.stubGlobal("__TAURI_INTERNALS__", {
-      convertFileSrc: (filePath: string) => `http://asset.localhost/${encodeURIComponent(filePath)}`,
-    });
-    vi.mocked(window.matchMedia).mockReturnValue({
-      matches: false,
-      addEventListener() {},
-      removeEventListener() {},
-    } as unknown as MediaQueryList);
-    let settings: Partial<LauncherSettings> = { disableBackgroundVideo: true, customBackgroundVideo: null };
-    bridge.command.mockImplementation(async (name: string, args?: { settings: typeof settings }) => {
-      if (name === "pick_background_file") return path;
-      if (name === "settings_set" && args) settings = args.settings;
-      if (name === "settings_get" || name === "settings_set") return settings;
-    });
-    await mount();
-    expect(document.querySelector("video")).toBeNull();
-    vi.mocked(HTMLMediaElement.prototype.play).mockClear();
-    fireEvent.click(screen.getByRole("button", { name: "Settings" }));
-    const choose = await screen.findByText("Choose file", {
-      selector: 'button[aria-label="Custom background video"]',
-    });
-    fireEvent.click(choose);
-    await waitFor(() => expect(document.querySelector("video")?.src).toContain(encodeURIComponent(path)));
-    const video = document.querySelector("video")!;
-    expect(settings.disableBackgroundVideo).toBe(false);
-    expect(video.play).toHaveBeenCalledTimes(1);
-    const firstSrc = video.src;
-
-    fireEvent.click(choose);
-    await waitFor(() => expect(video.src).not.toBe(firstSrc));
-    expect(video.src).toContain(encodeURIComponent(path));
-    expect(video.play).toHaveBeenCalledTimes(2);
-
-    fireEvent.error(video);
-    expect(video.src).not.toContain(encodeURIComponent(path));
-    expect(screen.getByText("This video couldn’t play. Try an H.264 MP4 file.")).toBeTruthy();
-  });
-  it("shows the selected video as a still frame under reduced motion", async () => {
-    bridge.native = true;
-    vi.stubGlobal("__TAURI_INTERNALS__", {
-      convertFileSrc: () => "http://asset.localhost/background_video.mp4",
-    });
-    bridge.command.mockImplementation(async (name: string) => name === "settings_get" ? {
-      customBackgroundVideo: "background_video.mp4",
-      reducedMotion: true,
-    } : undefined);
-    await mount();
-    const video = document.querySelector("video")!;
-    await waitFor(() => expect(video.src).toContain("asset.localhost/background_video.mp4"));
-    expect(video.hasAttribute("poster")).toBe(false);
-    expect(video.pause).toHaveBeenCalled();
-    expect(video.play).not.toHaveBeenCalled();
-    fireEvent.click(screen.getByRole("button", { name: "Settings" }));
-    expect(await screen.findByText("Reduced motion is on. The background shows a still frame.")).toBeTruthy();
-  });
-  it("accepts an accent color typed one character at a time", async () => {
-    const settings = { accentColor: null };
-    bridge.command.mockImplementation(async (name: string, args?: { settings: unknown }) => {
-      if (name === "settings_get") return settings;
-      if (name === "settings_set") return args?.settings;
-    });
-    await mount();
-    fireEvent.click(screen.getByRole("button", { name: "Settings" }));
-    fireEvent.click(await screen.findByRole("button", { name: "Accent color" }));
-    const input = await screen.findByRole("textbox", { name: "Accent color" });
-    const apply = screen.getByRole("button", { name: "Apply" });
-    fireEvent.change(input, { target: { value: "#f0" } });
-    expect(input).toHaveProperty("value", "#f0");
-    expect(apply).toHaveProperty("disabled", true);
-    fireEvent.change(input, { target: { value: "#F00707" } });
-    fireEvent.click(apply);
-    await waitFor(() => expect(bridge.command).toHaveBeenCalledWith("settings_set", {
-      settings: { accentColor: "#f00707" },
-    }));
-  });
-  it("pauses hidden-window video and resumes it on restore", async () => {
-    window.matchMedia = vi.fn().mockReturnValue({
-      matches: false,
-      addEventListener() {},
-      removeEventListener() {},
-    });
-    const hidden = vi.spyOn(document, "hidden", "get").mockReturnValue(false);
-    await mount();
-    const video = document.querySelector("video")!;
-    // 播放完全由可见性及偏好控制，避免隐藏启动时 autoplay 抢先播放。
-    expect(video.autoplay).toBe(false);
-    expect(video.play).toHaveBeenCalled();
-    expect(video.pause).not.toHaveBeenCalled();
-
-    hidden.mockReturnValue(true);
-    fireEvent(document, new Event("visibilitychange"));
-    expect(video.pause).toHaveBeenCalledTimes(1);
-    vi.mocked(video.play).mockClear();
-
-    hidden.mockReturnValue(false);
-    fireEvent(document, new Event("visibilitychange"));
-    expect(video.play).toHaveBeenCalledTimes(1);
-    expect(video.muted).toBe(true);
-  });
-  it("keeps initially hidden video paused and honors motion preferences on restore", async () => {
-    const hidden = vi.spyOn(document, "hidden", "get").mockReturnValue(true);
-    let onMotionChange = () => {};
-    const motion = {
-      matches: false,
-      addEventListener: (_name: string, listener: () => void) => { onMotionChange = listener; },
-      removeEventListener() {},
-    };
-    window.matchMedia = vi.fn().mockReturnValue(motion);
-    await mount();
-    const video = document.querySelector("video")!;
-    expect(video.play).not.toHaveBeenCalled();
-    expect(video.pause).toHaveBeenCalled();
-
-    motion.matches = true;
-    hidden.mockReturnValue(false);
-    fireEvent(document, new Event("visibilitychange"));
-    expect(video.play).not.toHaveBeenCalled();
-
-    motion.matches = false;
-    act(() => onMotionChange());
-    expect(video.play).toHaveBeenCalledTimes(1);
-  });
-  it("does not resume hidden video after changing audio or reduced motion settings", async () => {
-    const settings = { launchOnStartup: false, autoStartService: false, keepWebviewOnTray: true, reducedMotion: true, preventSleep: false, audioEnabled: false, updateChannel: "stable", updateSource: "auto", language: null, downloadSource: "auto", pythonSource: "auto", pypiSource: "auto" };
-    bridge.command.mockImplementation(async (name: string, args?: { settings: unknown }) => name === "settings_set" ? args?.settings : name === "settings_get" ? settings : undefined);
-    window.matchMedia = vi.fn().mockReturnValue({
-      matches: false,
-      addEventListener() {},
-      removeEventListener() {},
-    });
-    const hidden = vi.spyOn(document, "hidden", "get").mockReturnValue(true);
-    await mount();
-    const video = document.querySelector("video")!;
-    fireEvent.click(screen.getByRole("button", { name: "Settings" }));
-    const toggle = await screen.findByRole("switch", { name: "Reduce motion" });
-    fireEvent.click(toggle);
-    await waitFor(() => expect(bridge.command).toHaveBeenCalledWith("settings_set", { settings: { ...settings, reducedMotion: false } }));
-    await waitFor(() => expect(document.documentElement.classList.contains("reduced-motion")).toBe(false));
-    fireEvent.click(screen.getByRole("switch", { name: "Play background music" }));
-    await waitFor(() => expect(video.muted).toBe(false));
-    expect(video.play).not.toHaveBeenCalled();
-
-    hidden.mockReturnValue(false);
-    fireEvent(document, new Event("visibilitychange"));
-    expect(video.play).toHaveBeenCalledTimes(1);
-    expect(video.muted).toBe(false);
-    fireEvent.click(toggle);
-    await waitFor(() => expect(document.documentElement.classList.contains("reduced-motion")).toBe(true));
-    vi.mocked(video.play).mockClear();
-    hidden.mockReturnValue(true);
-    fireEvent(document, new Event("visibilitychange"));
-    hidden.mockReturnValue(false);
-    fireEvent(document, new Event("visibilitychange"));
-    expect(video.play).not.toHaveBeenCalled();
   });
   it("shows Deploy for missing components and Run after deployment", async () => {
     await mount();
@@ -354,132 +320,60 @@ describe("launcher actions", () => {
     expect(screen.getByRole("button", { name: /Deploy$/ }).getAttribute("title")).toBe("Download missing components. Click Run after deployment finishes.");
     await send({ sequence: 3, deployment_required: false });
     expect(screen.getByRole("button", { name: /Run$/ })).toBeTruthy();
-    expect(screen.queryByRole("button", { name: /Deploy$/ })).toBeNull();
     expect(bridge.command).not.toHaveBeenCalledWith("launcher_start");
     fireEvent.click(screen.getByRole("button", { name: /Run$/ }));
     await waitFor(() => expect(bridge.command).toHaveBeenCalledWith("launcher_start"));
   });
   it("launches only when the Rust snapshot permits it", async () => {
     await mount();
+    await send({ can_start: false });
+    expect(screen.getByRole("button", { name: /Run$/ })).toHaveProperty("disabled", true);
+    await send({ sequence: 3, can_start: true });
     fireEvent.click(screen.getByRole("button", { name: /Run$/ }));
     expect(bridge.command).toHaveBeenCalledWith("launcher_start");
-    await send({
-      phase: "starting",
-      can_start: false,
-      can_repair: false,
-      can_check: false,
-      can_cancel: true,
-    });
-    expect(
-      screen.getByRole("button", { name: /Starting/ }).hasAttribute("disabled"),
-    ).toBe(false);
-    expect(
-      screen
-        .getByRole("button", { name: /Repair environment/ })
-        .hasAttribute("disabled"),
-    ).toBe(true);
-    fireEvent.click(screen.getByRole("button", { name: /Starting/ }));
-    expect(screen.getByText(/Click again to cancel/)).toBeTruthy();
-    fireEvent.click(screen.getByRole("button", { name: /Click again to cancel/ }));
-    expect(bridge.command).toHaveBeenCalledWith("launcher_cancel");
   });
-  it("offers an explicit update and blocks launch and repair", async () => {
+  it("ignores legacy launcher update metadata and never exposes updater actions", async () => {
     await mount();
-    await send({
-      phase: "update_available",
-      update_version: "3.0.0",
-      can_update: true,
-      can_start: false,
-      can_repair: false,
-    });
-    fireEvent.click(screen.getByRole("button", { name: /Update launcher/ }));
-    expect(bridge.command).toHaveBeenCalledWith("launcher_install_update");
-    expect(screen.queryByRole("button", { name: /Run$/ })).toBeNull();
+    await send({ phase: "update_available", update_version: "9.9.9", update_notes: "Old notice", update_checked: false, can_check: true, can_update: true, can_start: true });
+    expect(screen.queryByRole("button", { name: /Update launcher/ })).toBeNull();
+    expect(screen.queryByText(/Old notice|9\.9\.9/)).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: /Run$/ }));
+    expect(bridge.command).toHaveBeenCalledWith("launcher_start");
+    expect(bridge.command.mock.calls.some(([name]) => /launcher_(check|install)_update/.test(name))).toBe(false);
   });
-  it.each(["launcher_start", "launcher_install_update"])(
-    "shows a rejected %s command, keeps the error across snapshots and permits retry",
-    async (name) => {
-      await mount();
-      const updating = name === "launcher_install_update";
-      const state = updating
-        ? { phase: "update_available" as const, update_version: "3.0.4", can_update: true, can_start: false }
-        : {};
-      if (updating) await send(state);
-      bridge.command.mockRejectedValueOnce("This operation is only allowed from a local launcher page.");
-      const label = updating ? /Update launcher/ : /Run$/;
-      fireEvent.click(screen.getByRole("button", { name: label }));
-      expect(await screen.findByText("This operation is only allowed from a local launcher page.")).toBeTruthy();
-      await send({ ...state, sequence: 3 });
-      expect(screen.getByText("This operation is only allowed from a local launcher page.")).toBeTruthy();
-      const errorDialog = screen.getByRole("alertdialog");
-      fireEvent.click(within(errorDialog).getByRole("button", { name: "Close" }));
-      fireEvent.click(screen.getByRole("button", { name: label }));
-      await waitFor(() => expect(bridge.command.mock.calls.filter(([command]) => command === name)).toHaveLength(2));
-      await waitFor(() => expect(screen.queryByText("This operation is only allowed from a local launcher page.")).toBeNull());
-    },
-  );
-  it("retries an update check rather than bypassing its failure", async () => {
+  it("keeps a rejected launch visible across snapshots and permits retry", async () => {
     await mount();
-    await send({
-      phase: "error",
-      operation: "check",
-      update_checked: false,
-      error: "Offline",
-      can_start: false,
-      can_repair: false,
-    });
-    fireEvent.click(screen.getByRole("button", { name: /Check again/ }));
-    expect(bridge.command).toHaveBeenCalledWith("launcher_check_update");
+    bridge.command.mockRejectedValueOnce("This operation is only allowed from a local launcher page.");
+    fireEvent.click(screen.getByRole("button", { name: /Run$/ }));
+    expect(await screen.findByText("This operation is only allowed from a local launcher page.")).toBeTruthy();
+    await send({ sequence: 3 });
+    expect(screen.getByText("This operation is only allowed from a local launcher page.")).toBeTruthy();
+    fireEvent.click(within(screen.getByRole("alertdialog")).getByRole("button", { name: "Close" }));
+    fireEvent.click(screen.getByRole("button", { name: /Run$/ }));
+    await waitFor(() => expect(bridge.command.mock.calls.filter(([name]) => name === "launcher_start")).toHaveLength(2));
   });
   it("confirms repair and never starts the service as a side effect", async () => {
     await mount();
-    await send({
-      phase: "error",
-      operation: "repair",
-      error: "venv broken",
-      can_start: false,
-      can_repair: true,
-    });
+    await send({ phase: "error", operation: "repair", error: "venv broken", can_start: false, can_repair: true });
     fireEvent.click(screen.getByRole("button", { name: /Retry repair/ }));
     expect(bridge.command).not.toHaveBeenCalledWith("launcher_repair");
     fireEvent.click(screen.getByRole("button", { name: "Start repair" }));
-    await waitFor(() =>
-      expect(bridge.command).toHaveBeenCalledWith("launcher_repair"),
-    );
+    await waitFor(() => expect(bridge.command).toHaveBeenCalledWith("launcher_repair"));
     expect(bridge.command).not.toHaveBeenCalledWith("launcher_start");
   });
   it("keeps repair disabled until the running service is stopped", async () => {
     await mount();
-    await send({
-      phase: "running",
-      backend_running: true,
-      can_start: false,
-      can_repair: false,
-      can_stop: true,
-    });
-    expect(
-      screen
-        .getByRole("button", { name: /Repair environment/ })
-        .hasAttribute("disabled"),
-    ).toBe(true);
+    await send({ phase: "running", backend_running: true, can_start: false, can_repair: false, can_stop: true });
+    expect(screen.getByRole("button", { name: /Repair environment/ })).toHaveProperty("disabled", true);
     fireEvent.click(screen.getByRole("button", { name: /Stop service/ }));
     expect(bridge.command).toHaveBeenCalledWith("launcher_stop");
   });
   it("cancels a running task by clicking the launch button twice", async () => {
     await mount();
-    await send({
-      phase: "starting",
-      can_start: false,
-      can_cancel: true,
-      can_repair: false,
-    });
-    const launch = screen.getByRole("button", { name: /Starting/ });
-    fireEvent.click(launch);
+    await send({ phase: "starting", can_start: false, can_cancel: true, can_repair: false });
+    fireEvent.click(screen.getByRole("button", { name: /Starting/ }));
     expect(bridge.command).not.toHaveBeenCalledWith("launcher_cancel");
-    const armed = screen.getByRole("button", {
-      name: /Click again to cancel/,
-    });
-    fireEvent.click(armed);
+    fireEvent.click(screen.getByRole("button", { name: /Click again to cancel/ }));
     expect(bridge.command).toHaveBeenCalledWith("launcher_cancel");
   });
   it("does not cancel a task until the exit confirmation is accepted", async () => {
@@ -488,74 +382,43 @@ describe("launcher actions", () => {
     fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
     expect(bridge.command).not.toHaveBeenCalledWith("launcher_cancel_and_exit");
     act(() => bridge.close());
-    fireEvent.click(
-      screen.getByRole("button", { name: "Cancel task and exit" }),
-    );
+    fireEvent.click(screen.getByRole("button", { name: "Cancel task and exit" }));
     expect(bridge.command).toHaveBeenCalledWith("launcher_cancel_and_exit");
   });
 });
 
 describe("snapshot ordering and progress", () => {
-  it("accepts the newest snapshot and rejects stale handshakes, duplicates and invalid sequence values", () => {
+  it("accepts the newest snapshot and rejects stale, duplicate and invalid sequences", () => {
     const current = { ...ready(), sequence: 4 };
-    for (const sequence of [0, 2, 4, NaN, Infinity, -1, 0.5])
-      expect(acceptSnapshot(current, { ...ready(), sequence })).toBe(current);
+    for (const sequence of [0, 2, 4, NaN, Infinity, -1, 0.5]) expect(acceptSnapshot(current, { ...ready(), sequence })).toBe(current);
     const next = { ...ready(), sequence: 5 };
     expect(acceptSnapshot(current, next)).toBe(next);
   });
   it("shows the current step on the launch button without raw output", async () => {
     await mount();
-    await send({
-      phase: "starting",
-      can_start: false,
-      can_cancel: true,
-      progress: {
-        title: "Preparing",
-        detail: "FETCH REPOSITORY BRANCH",
-        subtitle: "",
-        progress: 80.5,
-        uv_progress: { progress: 65, detail: "Dependencies", task_id: 1 },
-        is_error: false,
-        terminal: false,
-        sequence: 1,
-      },
-    });
+    await send({ phase: "starting", can_start: false, can_cancel: true, progress: {
+      title: "Preparing", detail: "FETCH REPOSITORY BRANCH", subtitle: "", progress: 80.5,
+      uv_progress: { progress: 65, detail: "Dependencies", task_id: 1 }, is_error: false, terminal: false, sequence: 1,
+    } });
     const button = screen.getByRole("button", { name: "Preparing" });
-    expect(button.hasAttribute("disabled")).toBe(false);
+    expect(button).toHaveProperty("disabled", false);
     fireEvent.click(button);
     expect(screen.getByText(/Click again to cancel/)).toBeTruthy();
-    expect(screen.queryByText(/FETCH/)).toBeNull();
-    expect(screen.queryByText(/Dependencies/)).toBeNull();
+    expect(screen.queryByText(/FETCH|Dependencies/)).toBeNull();
   });
   it("shows cancelling instead of the stale step after cancellation", async () => {
     await mount();
-    await send({
-      phase: "cancelling",
-      can_start: false,
-      can_cancel: true,
-      progress: {
-        title: "Preparing",
-        detail: "FETCH REPOSITORY BRANCH",
-        subtitle: "",
-        progress: 42,
-        is_error: false,
-        terminal: false,
-        sequence: 2,
-      },
-    });
+    await send({ phase: "cancelling", can_start: false, can_cancel: true, progress: {
+      title: "Preparing", detail: "FETCH REPOSITORY BRANCH", subtitle: "", progress: 42, is_error: false, terminal: false, sequence: 2,
+    } });
     expect(screen.getByRole("button", { name: "Cancelling" })).toBeTruthy();
     expect(screen.queryByText("Preparing")).toBeNull();
   });
 });
 
-it("uses the same complete translation keys in all languages including zh-neko", () => {
+it("uses complete, matching translations in all five languages", () => {
   for (const locale of ["zh-CN", "zh-TW", "ja", "en", "zh-neko"]) {
-    expect(Object.keys(dictionaries[locale]).sort()).toEqual(
-      [...localeKeys].sort(),
-    );
+    expect(Object.keys(dictionaries[locale]).sort()).toEqual([...localeKeys].sort());
     for (const key of localeKeys) expect(translator(locale)(key)).not.toBe(key);
-    expect(translator(locale)("update_hint", { version: "3.0.0" })).toContain(
-      "3.0.0",
-    );
   }
 });

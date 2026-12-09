@@ -228,6 +228,21 @@ fn value_as_string_list(value: &JsonValue) -> Vec<String> {
     }
 }
 
+/// 兼容桥随启动器内嵌，只落在启动器私有目录，不修改用户的 Alas 源码。
+fn install_backend_bridge() -> Result<PathBuf> {
+    let directory = crate::repository::data_dir().join("bridge");
+    std::fs::create_dir_all(&directory)?;
+    let path = directory.join("bridge.py");
+    let content = include_bytes!("../python/bridge.py");
+    if std::fs::read(&path).ok().as_deref() != Some(content.as_slice()) {
+        let mut temporary = tempfile::NamedTempFile::new_in(&directory)?;
+        use std::io::Write;
+        temporary.write_all(content)?;
+        temporary.persist(&path).map_err(|error| error.error)?;
+    }
+    Ok(path)
+}
+
 /// 托管中的 gui.py 子进程句柄。
 ///
 /// 持有后端进程组，使终止操作能连同 gui.py 派生的孙进程
@@ -267,7 +282,10 @@ impl ManagedBackend {
 
         // 使用仓库 venv 内的 Python 解释器，避免依赖系统全局 Python 环境。
         let mut command = Command::new(venv_python());
-        command.args(config.args());
+        let bridge = install_backend_bridge()?;
+        command.arg("-u").arg(bridge).args(config.args());
+        command.current_dir(azurpilot_repo_dir());
+        command.env("AP_BRIDGE_PORT", config.port.to_string());
         // 同时注入 AP / ALAS 的归属标记与信任密钥，兼容新旧 Python 后端。
         backend_env::configure(&mut command, std::process::id(), launcher_trust_secret());
         isolate_python_child_environment(&mut command);
@@ -389,10 +407,10 @@ fn kill_processes_using_port(port: u16) -> Result<()> {
         match sys.process(sys_pid) {
             Some(process) => {
                 let proc_name = process.name().to_string_lossy().to_lowercase();
-                let is_python_or_uv = proc_name.contains("python") || proc_name.contains("uv");
+                let _is_python_or_uv = proc_name.contains("python") || proc_name.contains("uv");
                 let is_managed = backend_env::is_managed_child(process.environ(), current_pid);
 
-                if is_managed || is_python_or_uv {
+                if is_managed {
                     info!(
                         "Killing managed/runtime process {} ({}) using configured WebUI port {}",
                         pid,
@@ -556,6 +574,7 @@ impl Drop for ManagedBackend {
             let sys = sysinfo::System::new_all();
             for (pid, process) in sys.processes() {
                 if pid.as_u32() != current_pid
+                    && process.name().to_string_lossy().to_lowercase().contains("python")
                     && backend_env::is_managed_child(process.environ(), current_pid)
                 {
                     let _ = process.kill();

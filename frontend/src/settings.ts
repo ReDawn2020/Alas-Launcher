@@ -1,0 +1,21 @@
+import type { LauncherSettings } from "./types";
+
+/** Keep the settings IPC payload limited to the supported contract. */
+export function resolveSettings(value?: Partial<LauncherSettings> | null): LauncherSettings {
+  return {
+    launchOnStartup: value?.launchOnStartup ?? false,
+    autoStartService: value?.autoStartService ?? false,
+    keepWebviewOnTray: value?.keepWebviewOnTray ?? false,
+    reducedMotion: value?.reducedMotion ?? false,
+    preventSleep: value?.preventSleep ?? false,
+    language: value?.language ?? null,
+    accentColor: value?.accentColor ?? null,
+    customBackgroundImage: value?.customBackgroundImage ?? null,
+    downloadSource: value?.downloadSource ?? "auto",
+    pythonSource: value?.pythonSource ?? "auto",
+    nodejsSource: value?.nodejsSource ?? "auto",
+    pypiSource: value?.pypiSource ?? "auto",
+    useProxy: value?.useProxy ?? false,
+    proxy: value?.proxy ?? null,
+  };
+}

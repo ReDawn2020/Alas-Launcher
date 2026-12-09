@@ -15,6 +15,7 @@ const bridge = vi.hoisted(() => ({
     locale: "zh-CN",
     version: "3.0.7",
     platform: "windows",
+    repositoryConfigured: true,
   })),
 }));
 vi.mock("./bridge", () => ({

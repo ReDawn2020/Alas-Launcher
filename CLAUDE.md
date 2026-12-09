@@ -1,5 +1,7 @@
 # CLAUDE.md
 
+> 本仓库当前是 Alas / ReDawnUI 本地适配版。先遵循 `AGENTS.md` 顶部“本地 ReDawnUI 适配版约定”和 `README.md`；下文原项目的 Python 3.14/uv、自更新、金丝雀、Mirror 酱、视频和时间炸弹说明仅为历史，不应恢复。自动安装复用或准备适合当前后端的环境，仓库地址与分支由用户在设置中编辑，更新保留本地改动。不得改动用户正在开发的 Alas/MuMu 源码。
+
 本文件为 Claude Code (claude.ai/code) 在本仓库中工作时提供指引。
 
 **必须使用中文与用户交流。**

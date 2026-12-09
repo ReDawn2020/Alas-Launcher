@@ -9,13 +9,13 @@ use crate::{
     notify::NotificationClickHandler,
     progress::{self, SplashUpdate},
     setup::{self, get_deploy_config, setup_azurpilot_repo, setup_environment},
-    start_minimized_arg_present, time_bomb_expiration_message, updater,
+    start_minimized_arg_present,
     windows::*,
 };
 // window_util 仅在 Windows 控制台探测中使用；拆出按平台导入避免 Linux 告警。
 #[cfg(windows)]
 use crate::window_util;
-use anyhow::{bail, Context, Result};
+use anyhow::{bail, Result};
 use rust_i18n::t;
 use serde::Serialize;
 use std::sync::Condvar;
@@ -31,7 +31,6 @@ use tauri::Emitter;
 #[cfg(any(windows, target_os = "macos"))]
 use tauri::tray::TrayIconBuilder;
 use tauri::{Manager, State, WebviewWindow};
-use tauri_plugin_dialog::DialogExt;
 use tracing::{debug, info, warn};
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize)]
@@ -100,7 +99,6 @@ struct Model {
     exiting: bool,
     dirty: bool,
     progress: progress::ProgressState,
-    update: Option<updater::AvailableUpdate>,
 }
 
 impl Model {
@@ -137,20 +135,19 @@ impl Model {
             exiting: false,
             dirty: true,
             progress: Default::default(),
-            update: None,
         }
     }
 
     fn snapshot(&self) -> Snapshot {
         let mut view = self.view.clone();
         let free = !self.active && !self.exiting;
-        let ready = free && view.update_checked && self.update.is_none() && !view.backend_running;
+        let ready = free && !view.backend_running;
         view.can_start = ready && !view.deployment_required;
         view.can_deploy = ready && view.deployment_required;
         view.can_repair = ready;
         view.can_stop = free && view.backend_running;
-        view.can_check = free && !view.backend_running;
-        view.can_update = free && self.update.is_some();
+        view.can_check = false;
+        view.can_update = false;
         view.can_cancel = self.active && !self.committing && !self.exiting;
         view
     }
@@ -223,8 +220,6 @@ impl Model {
                 Ok(()) => {
                     self.view.phase = if self.view.backend_running {
                         Phase::Running
-                    } else if self.update.is_some() {
-                        Phase::UpdateAvailable
                     } else {
                         Phase::Idle
                     };
@@ -286,7 +281,6 @@ pub(crate) struct Launcher {
     allow_exit: Arc<AtomicBool>,
     recreate: Arc<AtomicBool>,
     /// 已通知过的更新版本号，避免轮询期间对同一版本重复发通知。
-    notified_update: Mutex<Option<String>>,
     port: u16,
     skip_update: bool,
     minimized: bool,
@@ -397,143 +391,22 @@ impl Launcher {
         }
     }
 
+    /// 检查本地准备状态；不联系上游启动器更新服务。
     fn check(self: &Arc<Self>, auto_start: bool) -> Result<()> {
-        let (task, cancel) = self.begin(Operation::Check)?;
-        let controller = self.clone();
-        thread::spawn(move || {
-            let result = (|| {
-                let deployment_required =
-                    crate::components::deployment_required(&setup::azurpilot_repo_dir());
-                let store = controller
-                    .app
-                    .state::<Arc<crate::settings::Store>>();
-                let settings = store.get();
-                let update = if controller.skip_update || settings.skip_update {
-                    info!("Launcher update check skipped by user setting");
-                    None
-                } else {
-                    // 检查期间用户可能刚打开跳过开关：此时即使检查失败也放行启动。
-                    match updater::check_update(&cancel, settings.update_channel) {
-                        Ok(update) => update,
-                        Err(error) if store.get().skip_update => {
-                            warn!("Update check failed while updates are skipped: {error:#}");
-                            None
-                        }
-                        Err(error) => return Err(error),
-                    }
-                };
-                // 写回模型前再确认一次，避免检查期间切换设置导致门禁状态过期。
-                let update = if !controller.skip_update && store.get().skip_update {
-                    None
-                } else {
-                    update
-                };
-                let mut model = controller.model.lock().unwrap();
-                if !model.accepts(task) {
-                    bail!(t!("launcher.cancelled"));
-                }
-                model.view.deployment_required = deployment_required;
-                model.view.update_version = update.as_ref().map(|u| u.version.clone());
-                model.view.update_notes = update.as_ref().and_then(|u| u.notes.clone());
-                model.update = update;
-                model.view.update_checked = true;
-                Ok(())
-            })();
-            let success = result.is_ok();
-            controller.finish(task, result);
-            let view = controller.snapshot();
-            // 发现新版本且与上次通知的版本不同：发原生通知提醒（点击唤起
-            // 首页，由用户在主按钮上手动确认更新）。
-            if let Some(version) = view.update_version.clone() {
-                let mut notified = controller.notified_update.lock().unwrap();
-                if notified.as_deref() != Some(version.as_str()) {
-                    *notified = Some(version.clone());
-                    drop(notified);
-                    let click_app = controller.app.clone();
-                    let click: crate::notify::NotificationClickHandler = Arc::new(move || {
-                        let _ = crate::windows::show_launcher_home(&click_app);
-                    });
-                    let data = serde_json::json!({
-                        "content": t!("launcher_update.notify_body", version = version),
-                        "updata": "true",
-                    });
-                    if let Err(error) = crate::notify::display(&controller.app, data, &click) {
-                        warn!("Failed to show update notification: {error:#}");
-                    }
-                }
-            }
-            if auto_start && success && view.can_start {
-                let _ = controller.start();
-            } else if view.update_version.is_some() || view.deployment_required {
-                let _ = show_launcher_home(&controller.app);
-            }
-        });
-        Ok(())
-    }
-
-    /// 供设置切换与定期轮询触发的静默检查：任务互斥时跳过本轮。
-    pub(crate) fn request_update_check(self: &Arc<Self>) {
-        if let Err(error) = self.check(false) {
-            debug!("Skipped periodic update check: {error:#}");
-        }
-    }
-
-    /// 切换“跳过更新”后立即同步启动门禁，不必等下一轮检查。
-    pub(crate) fn sync_skip_update(&self, skip: bool) {
+        let required = crate::components::deployment_required(&setup::azurpilot_repo_dir());
         self.change(|model| {
-            if model.active {
-                return;
-            }
-            if skip {
-                model.update = None;
-                model.view.update_version = None;
-                model.view.update_notes = None;
-                model.view.update_checked = true;
-            } else {
-                model.view.update_checked = false;
-            }
+            model.view.deployment_required = required;
+            model.view.update_checked = true;
+            model.view.phase = if model.view.backend_running { Phase::Running } else { Phase::Idle };
             model.touch();
         });
+        if auto_start && self.snapshot().can_start { self.start()?; }
+        Ok(())
     }
 
-    fn install_update(self: &Arc<Self>) -> Result<()> {
-        let (task, cancel) = self.begin(Operation::Update)?;
-        let controller = self.clone();
-        thread::spawn(move || {
-            let result = (|| {
-                let update = controller
-                    .model
-                    .lock()
-                    .unwrap()
-                    .update
-                    .clone()
-                    .context("missing update")?;
-                let settings = controller.app.state::<Arc<crate::settings::Store>>().get();
-                updater::install_update(
-                    &update,
-                    cancel,
-                    |u| controller.publish(task, u),
-                    || {
-                        // Cancellation and the atomic replacement handoff share the state lock.
-                        let mut model = controller.model.lock().unwrap();
-                        if !model.accepts(task) {
-                            bail!(t!("launcher.cancelled"));
-                        }
-                        model.committing = true;
-                        model.touch();
-                        controller.changed.notify_all();
-                        Ok(())
-                    },
-                    &settings,
-                )?;
-                controller.allow_exit.store(true, Ordering::SeqCst);
-                controller.changed.notify_all();
-                controller.app.exit(0);
-                Ok(())
-            })();
-            controller.finish(task, result);
-        });
-        Ok(())
+    pub(crate) fn repository_editable(&self) -> bool {
+        let model = self.lock_model();
+        !model.active && !model.exiting && !model.view.backend_running
     }
 
     fn deploy(self: &Arc<Self>) -> Result<()> {
@@ -1035,7 +908,7 @@ fn launcher_context(window: WebviewWindow) -> Result<serde_json::Value, String> 
     authorize(&window, false)?;
     info!("React page context ready: {}", window.label());
     Ok(
-        serde_json::json!({ "locale": rust_i18n::locale().to_string(), "version": env!("CARGO_PKG_VERSION"), "platform": std::env::consts::OS }),
+        serde_json::json!({ "locale": rust_i18n::locale().to_string(), "version": env!("CARGO_PKG_VERSION"), "platform": std::env::consts::OS, "repositoryConfigured": crate::repository::configured() }),
     )
 }
 #[tauri::command]
@@ -1064,16 +937,21 @@ action_command!(launcher_start, start);
 action_command!(launcher_deploy, deploy);
 action_command!(launcher_stop, stop);
 action_command!(launcher_repair, repair);
-action_command!(launcher_install_update, install_update);
 action_command!(launcher_cancel_and_exit, exit);
 action_command!(launcher_cancel, cancel_task);
 #[tauri::command]
-fn launcher_check_update(
-    window: WebviewWindow,
-    controller: State<'_, Arc<Launcher>>,
-) -> Result<(), String> {
+fn repository_get(window: WebviewWindow) -> Result<crate::repository::Repository, String> {
     authorize(&window, true)?;
-    controller.check(false).map_err(|e| e.to_string())
+    crate::repository::get().map_err(|error| format!("{error:#}"))
+}
+#[tauri::command]
+fn repository_set(window: WebviewWindow, controller: State<'_, Arc<Launcher>>, repository: crate::repository::Repository) -> Result<crate::repository::Repository, String> {
+    authorize(&window, true)?;
+    let model = controller.lock_model();
+    if model.active || model.exiting || model.view.backend_running { return Err(t!("launcher.busy").to_string()); }
+    let result = crate::repository::set(repository).map_err(|error| format!("{error:#}"));
+    drop(model);
+    result
 }
 #[tauri::command]
 fn launcher_open_webui(
@@ -1100,7 +978,7 @@ fn launcher_back(
 ) -> Result<(), String> {
     authorize(&window, true)?;
     controller.change(|m| {
-        if !m.active && m.view.update_checked && m.update.is_none() {
+        if !m.active {
             m.view.phase = if m.view.backend_running {
                 Phase::Running
             } else {
@@ -1117,17 +995,9 @@ fn launcher_back(
 pub(crate) fn run() -> Result<()> {
     #[cfg(windows)]
     {
-        if updater::try_apply_launcher_update_from_args()? {
-            return Ok(());
-        }
         unsafe {
             use winapi::um::wincon::{AttachConsole, ATTACH_PARENT_PROCESS};
-            if std::env::var_os(updater::LAUNCHER_UPDATE_NO_CONSOLE_ENV).is_some() {
-                std::env::remove_var(updater::LAUNCHER_UPDATE_NO_CONSOLE_ENV);
-            } else {
-                window_util::HAS_CONSOLE
-                    .store(AttachConsole(ATTACH_PARENT_PROCESS) != 0, Ordering::Relaxed);
-            }
+            window_util::HAS_CONSOLE.store(AttachConsole(ATTACH_PARENT_PROCESS) != 0, Ordering::Relaxed);
         }
     }
     setup_environment()?;
@@ -1140,7 +1010,7 @@ pub(crate) fn run() -> Result<()> {
     let preview_deploy =
         cfg!(debug_assertions) && std::env::args().any(|arg| arg == "--preview-deploy");
     let minimized = start_minimized_arg_present();
-    let auto_start = minimized || std::env::var_os("AZURPILOT_RESUME_START").is_some();
+    let auto_start = std::env::var_os("AZURPILOT_RESUME_START").is_some();
     let settings_store = Arc::new(crate::settings::Store::new());
     // 启动时恢复已保存的语言覆盖，Rust 侧消息与前端一致。
     crate::i18n::apply_override(settings_store.get().language.as_deref());
@@ -1163,12 +1033,11 @@ pub(crate) fn run() -> Result<()> {
         }))
         .invoke_handler(tauri::generate_handler![
             launcher_context, launcher_snapshot, launcher_start, launcher_deploy, launcher_stop, launcher_repair,
-            launcher_check_update, launcher_install_update, launcher_open_webui, launcher_show_home,
+            repository_get, repository_set, launcher_open_webui, launcher_show_home,
             launcher_cancel_and_exit, launcher_cancel, launcher_back,
             crate::save_as, crate::download_today_gui_log, crate::download_today_launcher_log, crate::retry_backend_connection,
             crate::download_log_archive, crate::prompt_log_archive_path,
             crate::settings::settings_get, crate::settings::settings_set,
-            crate::settings::settings_open_mirror_chyan,
             crate::settings::pick_background_file,
             crate::window_hide, crate::window_minimize, crate::window_toggle_maximize, crate::window_close, crate::window_exit_application,
             crate::window_start_dragging, crate::window_is_maximized, crate::window_fit_content,
@@ -1176,9 +1045,15 @@ pub(crate) fn run() -> Result<()> {
             crate::tray_menu::tray_instances
         ])
         .setup(move |app| {
+            // 便携模式：背景图保存在 exe 相邻目录，编译期 asset scope 无法预知，
+            // 这里运行时把便携背景目录加入 asset 协议作用域，保证自定义背景可读。
+            let backgrounds = crate::repository::data_dir().join("backgrounds");
+            if let Err(error) = app.asset_protocol_scope().allow_directory(&backgrounds, true) {
+                warn!("Failed to allow portable background directory {backgrounds:?}: {error:#}");
+            }
             let controller = Arc::new(Launcher { app: app.handle().clone(), model: Mutex::new(Model::new()), changed: Condvar::new(),
                 backend: Mutex::new(None), session: Mutex::new(None), allow_exit: allow_for_setup.clone(),
-                recreate: Arc::new(AtomicBool::new(false)), notified_update: Mutex::new(None), port, skip_update: preview_deploy, minimized });
+                recreate: Arc::new(AtomicBool::new(false)), port, skip_update: preview_deploy, minimized });
             app.manage(controller.clone());
             app.manage(settings_store.clone());
             let auto_start = auto_start || settings_store.auto_start_service();
@@ -1188,35 +1063,8 @@ pub(crate) fn run() -> Result<()> {
                     warn!("Failed to restore prevent-sleep lock: {error:#}");
                 }
             }
-            match time_bomb_expiration_message() {
-                Ok(Some(message)) => {
-                    allow_for_setup.store(true, Ordering::SeqCst);
-                    let handle = app.handle().clone();
-                    app.dialog().message(message).title(t!("dialog.test_ended")).show(move |_| handle.exit(0));
-                    return Ok(());
-                }
-                Err(error) => warn!("Unable to verify test expiration: {error:#}"),
-                _ => {}
-            }
             create_tray(app)?;
             controller.dispatch();
-            // 每 10 分钟静默检查一次更新：发现新版本时首页主按钮变为
-            // “更新”，并经原生通知提醒一次（同一版本只提醒一遍）。
-            let poller = controller.clone();
-            thread::spawn(move || {
-                while !poller.allow_exit.load(Ordering::SeqCst) {
-                    for _ in 0..(10 * 60) {
-                        if poller.allow_exit.load(Ordering::SeqCst) {
-                            return;
-                        }
-                        thread::sleep(std::time::Duration::from_secs(1));
-                    }
-                    if poller.allow_exit.load(Ordering::SeqCst) {
-                        return;
-                    }
-                    poller.request_update_check();
-                }
-            });
             if !minimized { show_launcher_home(app.handle())?; }
             if preview_deploy {
                 controller.change(|model| { model.view.update_checked = true; model.view.deployment_required = true; model.touch(); });
@@ -1238,9 +1086,9 @@ pub(crate) fn run() -> Result<()> {
             }
             tauri::RunEvent::WindowEvent { label, event: tauri::WindowEvent::CloseRequested { api, .. }, .. } => {
                 if allow_for_run.load(Ordering::SeqCst) { return; }
-                api.prevent_close();
-                if label == "launcher" { app.state::<Arc<Launcher>>().request_close(); }
+                if label == "launcher" { api.prevent_close(); app.state::<Arc<Launcher>>().request_close(); }
                 else if label == "main" {
+                    api.prevent_close();
                     #[cfg(windows)]
                     if let Some(window) = app.get_webview_window("main") {
                         if window.eval("if (window.__AZURPILOT_OPEN_CLOSE_PROMPT) window.__AZURPILOT_OPEN_CLOSE_PROMPT();").is_err() { minimize_main_window_to_tray(app); }
@@ -1470,16 +1318,14 @@ mod tests {
         assert_eq!(model.view.phase, Phase::Starting);
     }
     #[test]
-    fn update_gate_and_failed_checks_cannot_be_bypassed() {
-        let mut m = Model::new();
-        assert!(m.begin(Operation::Start).is_err());
-        assert!(m.begin(Operation::Deploy).is_err());
-        let (task, _) = m.begin(Operation::Check).unwrap();
-        m.finish(task, Err(anyhow!("offline")));
-        assert!(!m.snapshot().can_start);
-        assert!(!m.snapshot().can_deploy);
-        assert!(!m.snapshot().can_repair);
-        assert!(m.snapshot().can_check);
+    fn local_start_does_not_require_upstream_update_checks() {
+        let mut model = ready();
+        model.view.update_checked = false;
+        assert!(model.snapshot().can_start);
+        assert!(model.snapshot().can_repair);
+        assert!(!model.snapshot().can_check);
+        assert!(!model.snapshot().can_update);
+        model.begin(Operation::Start).unwrap();
     }
     #[test]
     fn cancellation_and_new_tasks_reject_late_progress() {

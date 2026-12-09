@@ -109,6 +109,7 @@ pub(crate) struct Client {
     h3_failures: Arc<Mutex<HashMap<String, Instant>>>,
     tls_compatibility: Arc<Mutex<HashMap<String, Instant>>>,
     resolver: Arc<Resolver>,
+    standard_tls: bool,
 }
 
 pub(crate) struct ClientBuilder {
@@ -123,6 +124,12 @@ pub(crate) struct ClientBuilder {
         Vec<rustls::pki_types::CertificateDer<'static>>,
         rustls::pki_types::PrivateKeyDer<'static>,
     )>,
+    /// 仅用标准 HTTPS/TCP，不尝试 QUIC，也不做 TLS 记录分片。
+    /// 供访问公网可达源（GitHub/Google 等）的工具下载使用，避免“防 SNI”传输
+    /// 在普通网络下因 UDP 被阻断或畸形分片被重置而连不上。
+    standard_tls: bool,
+    /// 可选本地代理（如 `http://127.0.0.1:7890`）；设置后所有 TCP 请求经其转发。
+    proxy: Option<reqwest::Proxy>,
 }
 
 impl Client {
@@ -152,6 +159,8 @@ impl Client {
             resolver,
             extra_roots: Vec::new(),
             client_auth: None,
+            standard_tls: false,
+            proxy: None,
         }
     }
 
@@ -181,7 +190,7 @@ impl Client {
     }
 
     fn try_h3(&self, url: &Url) -> bool {
-        if self.quic.is_none() || is_loopback(url) || url.scheme() != "https" {
+        if self.standard_tls || self.quic.is_none() || is_loopback(url) || url.scheme() != "https" {
             return false;
         }
         let mut failures = self.h3_failures.lock().unwrap_or_else(|e| e.into_inner());
@@ -198,7 +207,7 @@ impl Client {
     }
 
     fn fragment_tls(&self, url: &Url) -> bool {
-        if url.scheme() != "https" || is_loopback(url) {
+        if self.standard_tls || url.scheme() != "https" || is_loopback(url) {
             return false;
         }
         let mut failures = self
@@ -494,6 +503,19 @@ impl ClientBuilder {
         self
     }
 
+    /// 仅走标准 HTTPS/TCP：不尝试 QUIC，也不做 TLS 记录分片。
+    pub(crate) fn standard_tls(mut self) -> Self {
+        self.standard_tls = true;
+        self
+    }
+
+    /// 设置本地代理（如 `http://127.0.0.1:7890`），TCP 请求经其转发。
+    /// 代理会覆盖 `no_proxy()` 的效果，使下载能经用户指定的本地代理出网。
+    pub(crate) fn proxy(mut self, address: &str) -> Result<Self> {
+        self.proxy = Some(reqwest::Proxy::all(address)?);
+        Ok(self)
+    }
+
     pub(crate) fn build(self) -> Result<Client> {
         let _guard = runtime().enter();
         let mut roots =
@@ -509,8 +531,15 @@ impl ClientBuilder {
         tls.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
         let mut fragmented_tls = tls.clone();
         fragmented_tls.max_fragment_size = Some(TLS_FRAGMENT_SIZE);
-        let tcp = self.tcp.use_preconfigured_tls(fragmented_tls).build()?;
-        let plain_tcp = self.plain_tcp.use_preconfigured_tls(tls).build()?;
+        let proxy = self.proxy.clone();
+        let mut tcp = self.tcp;
+        let mut plain_tcp = self.plain_tcp;
+        if let Some(proxy) = proxy {
+            tcp = tcp.proxy(proxy.clone());
+            plain_tcp = plain_tcp.proxy(proxy);
+        }
+        let tcp = tcp.use_preconfigured_tls(fragmented_tls).build()?;
+        let plain_tcp = plain_tcp.use_preconfigured_tls(tls).build()?;
         let quic = match self.quic.build() {
             Ok(client) => Some(client),
             Err(error) => {
@@ -528,6 +557,7 @@ impl ClientBuilder {
             h3_failures: Arc::new(Mutex::new(HashMap::new())),
             tls_compatibility: Arc::new(Mutex::new(HashMap::new())),
             resolver: self.resolver,
+            standard_tls: self.standard_tls,
         })
     }
 }

@@ -358,11 +358,13 @@ fn ensure_with_candidates(
         sources
             .nodejs_source
             .urls(sources.download_source, VERSION, &distribution.filename());
-    let client = Client::builder()
+    let mut builder = Client::builder()
         .https_only(true)
-        .connect_timeout(Duration::from_secs(15))
-        .timeout(Duration::from_secs(600))
-        .build()?;
+        .connect_timeout(Duration::from_secs(15));
+    if let Some(proxy) = sources.normalized_proxy() {
+        builder = builder.proxy(&proxy)?;
+    }
+    let client = builder.timeout(Duration::from_secs(600)).build()?;
     status(update(
         t!("setup.downloading_nodejs", version = VERSION),
         t!("setup.downloading_nodejs", version = VERSION),

@@ -27,3 +27,12 @@ AzurLaneAutoScript.app/
 
 # 本地多 AI 协作登记，不入库。
 交流.txt
+
+# Local launcher deliverables and Python adapter bytecode.
+/dist/
+/python/__pycache__/
+/tests/python/__pycache__/
+
+# Icon backups and intermediate renders.
+/icons/*.bak
+/icons/icon-256.png
