@@ -83,7 +83,7 @@ impl Distribution {
     fn target(&self, root: &Path) -> Result<PathBuf> {
         crate::components::secure_target(
             root,
-            &format!(".azurpilot/tools/nodejs/{}", self.directory()),
+            &format!("tools/nodejs/{}", self.directory()),
         )
     }
 }

@@ -60,6 +60,9 @@ fn candidates(root: &Path) -> Vec<PathBuf> {
     paths.extend(components::configured_path(root, "Python", "PythonExecutable"));
     if let Ok(bytes) = fs::read(runtime_record()) { if let Ok(record) = serde_json::from_slice::<RuntimeRecord>(&bytes) { paths.push(record.python); } }
     paths.extend([root.join("toolkit/python.exe"), root.join(".venv/Scripts/python.exe"), root.join(".venv/bin/python"), runtime_python(&private_root().join("runtime"))]);
+    // 便携运行库：用户可把现成 Python 环境（含依赖）放到启动器数据目录下的 toolkit，
+    // 与源码目录隔离，随 exe 一起分发。
+    paths.push(repository::data_dir().join("toolkit/python.exe"));
     #[cfg(windows)]
     paths.push(PathBuf::from(r"D:\AzurLaneAutoScript\toolkit\python.exe"));
     paths.extend(components::find_on_path(if cfg!(windows) { "python.exe" } else { "python3" }));
@@ -176,7 +179,7 @@ fn prepare_python(root: &Path, sources: &Preferences, cancel: Arc<AtomicBool>, p
         command.args([action,"--yes","--no-rc","--override-channels","--channel",channel,"--prefix"]).arg(&environment)
             .env("MAMBA_ROOT_PREFIX", components::tools_dir().join("mamba-cache"));
         apply_proxy_env(&mut command, sources);
-        if legacy(root) { command.args(["python=3.7", "pip=23.0.1", "numpy=1.18.5", "av=8.1.0"]); }
+        if legacy(root) { command.args(["python=3.7", "pip=23.0.1", "numpy=1.18.5", "av=8.1.0", "openssl=1.1"]); }
         else { command.args(["python=3.11", "pip"]); }
         if checked(&mut command, &cancel, "无法自动准备 Python，请检查网络或用 ALAS_PYTHON 指定已有兼容环境").is_ok() { installed = true; break; }
         ensure_not_cancelled(&cancel)?;
