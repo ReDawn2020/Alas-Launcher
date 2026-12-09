@@ -136,7 +136,7 @@ AzurPilot 启动模拟器时根据 `AP_LAUNCHER_JOB_BREAKAWAY=1` 或兼容别名
 
 ### 部署配置
 
-`config/deploy.yaml` 保留后端 WebUI/ADB 等业务选项。启动器不依赖后端 deploy 安装器定位目录。配置迁移写入 `.venv` 解释器路径及 `.azurpilot/tools/` 下的 Git/ADB 路径，保留用户其他配置。Python 与依赖由启动器的 uv 安装，前端在依赖就绪后由 deploy 脚本构建；不使用旧六组件预构建模式。
+`config/deploy.yaml` 保留后端 WebUI/ADB 等业务选项。启动器不依赖后端 deploy 安装器定位目录。配置迁移写入 `.venv` 解释器路径及数据目录（便携模式下 exe 相邻 `.alas`）下的 Git/ADB 路径，保留用户其他配置。Python 与依赖由启动器的 uv 安装，前端在依赖就绪后由 deploy 脚本构建；不使用旧六组件预构建模式。
 
 ### 时间炸弹机制
 

@@ -10,7 +10,6 @@ use std::{env, fs::{self, File}, io::{Read, Write}, path::{Component, Path, Path
     process::{Command, Stdio}, sync::{atomic::AtomicBool, Arc}, time::Duration};
 use tracing::info;
 
-pub(crate) const TOOLS_DIR: &str = ".azurpilot/tools";
 const MAX_DOWNLOAD: u64 = 200 * 1024 * 1024;
 
 /// 工具安装在启动器的数据目录（便携模式下位于 exe 相邻的 `.alas`），
