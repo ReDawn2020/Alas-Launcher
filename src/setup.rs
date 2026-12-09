@@ -44,17 +44,24 @@ pub fn setup_environment() -> Result<()> {
 pub fn get_deploy_config() -> Option<Value> {
     serde_yaml::from_str(&fs::read_to_string(azurpilot_repo_dir().join("config/deploy.yaml")).ok()?).ok()
 }
-fn private_root() -> PathBuf { repository::data_dir().join("environments").join(repository::repository_key(&azurpilot_repo_dir())) }
+fn private_root() -> PathBuf { private_root_for(&azurpilot_repo_dir()) }
+fn private_root_for(root: &Path) -> PathBuf { repository::data_dir().join("environments").join(repository::repository_key(root)) }
 fn runtime_python(prefix: &Path) -> PathBuf { prefix.join(if cfg!(windows) { "python.exe" } else { "bin/python" }) }
 fn runtime_record() -> PathBuf { private_root().join("runtime.json") }
 #[derive(Serialize, Deserialize)]
 struct RuntimeRecord { python: PathBuf, fingerprint: String }
 pub fn venv_python() -> PathBuf {
     if let Some(path) = PYTHON.lock().unwrap().clone() { return path; }
+    let root = azurpilot_repo_dir();
+    // 新版不读取旧 runtime.json 或候选列表，避免将 toolkit/过期依赖误当作项目环境。
+    // 实际启动前 prepare_python 必须完成 locked sync，uv 会检查 requires-python。
+    if crate::uv_runtime::is_project(&root) {
+        return crate::uv_runtime::python(&crate::uv_runtime::environment(&private_root(), &fingerprint(&root)));
+    }
     if let Ok(bytes) = fs::read(runtime_record()) {
         if let Ok(record) = serde_json::from_slice::<RuntimeRecord>(&bytes) { if record.python.is_file() { return record.python; } }
     }
-    candidates(&azurpilot_repo_dir()).into_iter().find(|path| path.is_file()).unwrap_or_else(|| runtime_python(&private_root().join("runtime")))
+    candidates(&root).into_iter().find(|path| path.is_file()).unwrap_or_else(|| runtime_python(&private_root().join("runtime")))
 }
 fn candidates(root: &Path) -> Vec<PathBuf> {
     let mut paths = Vec::new();
@@ -77,6 +84,10 @@ pub fn isolate_python_child_environment(command: &mut Command) {
     command.env("PYTHONNOUSERSITE", "1").env("PYTHONDONTWRITEBYTECODE", "1").env("PYTHONUTF8", "1");
     command.current_dir(azurpilot_repo_dir());
     let python = venv_python();
+    let root = azurpilot_repo_dir();
+    if crate::uv_runtime::is_project(&root) {
+        crate::uv_runtime::configure_python_child(command, &private_root_for(&root), &fingerprint(&root));
+    }
     let mut paths = Vec::new();
     if let Some(parent) = python.parent() {
         paths.extend([parent.to_owned(), parent.join("Scripts"), parent.join("Library/bin")]);
@@ -103,7 +114,7 @@ fn checked(command: &mut Command, cancel: &AtomicBool, message: &str) -> Result<
     if !run_status_command(command, cancel)?.success() { bail!("{message}"); }
     Ok(())
 }
-fn capture(command: &mut Command, cancel: &AtomicBool, timeout: Duration) -> Result<Option<Vec<u8>>> {
+pub(crate) fn capture(command: &mut Command, cancel: &AtomicBool, timeout: Duration) -> Result<Option<Vec<u8>>> {
     command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).create_no_window();
     let mut child = TaskChild::spawn(command)?;
     let stdout = child.take_stdout().ok_or_else(|| anyhow!("无法读取环境检查结果"))?;
@@ -122,15 +133,28 @@ fn capture(command: &mut Command, cancel: &AtomicBool, timeout: Duration) -> Res
 fn legacy(root: &Path) -> bool {
     fs::read_to_string(root.join("requirements.txt")).is_ok_and(|text| text.contains("mxnet==1.6") || text.contains("numpy==1.16"))
 }
-const PROBE: &str = "import sys,json,importlib; names=['uvicorn','starlette','numpy','mxnet','pydantic','av','cv2','scipy','PIL','adbutils','cnocr','yaml','rich','psutil']; [importlib.import_module(n) for n in names]; print(json.dumps({'version':list(sys.version_info[:2])}))";
+const LEGACY_PROBE: &str = "import sys,json,importlib; names=['uvicorn','starlette','numpy','mxnet','pydantic','av','cv2','scipy','PIL','adbutils','cnocr','yaml','rich','psutil']; [importlib.import_module(n) for n in names]; print(json.dumps({'version':list(sys.version_info[:2])}))";
+const PROJECT_PROBE: &str = r#"import sys,json,importlib,importlib.util,pathlib
+if pathlib.Path('module/device/pkg_resources/__init__.py').is_file():
+    importlib.import_module('module.device.pkg_resources')
+names=['uvicorn','starlette','numpy','pydantic','av','cv2','scipy','PIL','adbutils','yaml','rich','psutil']
+names += [n for n in ['onnxruntime','rapidocr','ncnn'] if importlib.util.find_spec(n) is not None]
+[importlib.import_module(n) for n in names]
+print(json.dumps({'version':list(sys.version_info[:3])}))"#;
 fn usable_python(path: &Path, root: &Path, cancel: &AtomicBool) -> Result<bool> {
+    let project = crate::uv_runtime::is_project(root);
     let mut command = Command::new(path);
-    command.args(["-B", "-c", PROBE]).current_dir(root).env_remove("PYTHONHOME").env_remove("PYTHONPATH").env("PYTHONNOUSERSITE", "1").env("PYTHONDONTWRITEBYTECODE", "1");
+    command.args(["-B", "-c", if project { PROJECT_PROBE } else { LEGACY_PROBE }]).current_dir(root)
+        .env_remove("PYTHONHOME").env_remove("PYTHONPATH").env("PYTHONNOUSERSITE", "1").env("PYTHONDONTWRITEBYTECODE", "1");
     let output = match capture(&mut command, cancel, Duration::from_secs(90)) { Ok(Some(output)) => output, Ok(None) => return Ok(false), Err(error) => { ensure_not_cancelled(cancel)?; warn!("Python candidate could not be probed: {error}"); return Ok(false); } };
     let Some(value) = String::from_utf8_lossy(&output).lines().rev().find_map(|line| serde_json::from_str::<Value>(line).ok()) else { return Ok(false); };
-    Ok(!legacy(root) || value["version"] == serde_json::json!([3,7]))
+    // uv 项目到达此处前必须已完成 locked sync；它验证完整的补丁版本范围。
+    Ok(project || !legacy(root) || value["version"] == serde_json::json!([3,7]))
 }
-fn fingerprint(root: &Path) -> String { format!("{:x}", Sha256::digest(fs::read(root.join("requirements.txt")).unwrap_or_default())) }
+fn fingerprint(root: &Path) -> String {
+    if crate::uv_runtime::is_project(root) { crate::uv_runtime::fingerprint(root) }
+    else { format!("{:x}", Sha256::digest(fs::read(root.join("requirements.txt")).unwrap_or_default())) }
+}
 fn save_python(path: PathBuf, root: &Path) -> Result<()> {
     *PYTHON.lock().unwrap() = Some(path.clone());
     let record = RuntimeRecord { python: path, fingerprint: fingerprint(root) };
@@ -153,6 +177,14 @@ fn conda_channels(sources: &Preferences) -> Vec<&'static str> {
     channels
 }
 fn prepare_python(root: &Path, sources: &Preferences, cancel: Arc<AtomicBool>, progress: &mut impl FnMut(SplashUpdate), force: bool) -> Result<PathBuf> {
+    if crate::uv_runtime::is_project(root) {
+        progress(SplashUpdate::loading(rust_i18n::t!("setup.preparing_env"), rust_i18n::t!("setup.uv_parsing"), 45));
+        let python = crate::uv_runtime::prepare(root, &private_root_for(root), sources, cancel.clone(), force)?;
+        if !usable_python(&python, root, &cancel)? { bail!(rust_i18n::t!("uv_runtime.probe_failed").to_string()); }
+        save_python(python.clone(), root)?;
+        info!("Prepared a locked private uv project environment");
+        return Ok(python);
+    }
     if !force {
         for candidate in candidates(root) {
             progress(SplashUpdate::loading(rust_i18n::t!("setup.checking_env"), rust_i18n::t!("setup.checking_python"), 35));
@@ -228,7 +260,7 @@ fn install_dependencies(python: &Path, root: &Path, sources: &Preferences, cance
 
 /// 把用户配置的本地代理注入子进程（micromamba/pip/git 等走自身网络栈的工具）。
 /// 同时注入大写与小写变量名，兼容不同工具对代理环境变量的识别。
-fn apply_proxy_env(command: &mut Command, sources: &Preferences) {
+pub(crate) fn apply_proxy_env(command: &mut Command, sources: &Preferences) {
     if let Some(proxy) = sources.normalized_proxy() {
         for key in ["HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"] {
             command.env(key, &proxy);
@@ -243,6 +275,7 @@ fn build_frontend(python: &Path, sources: &Preferences, cancel: Arc<AtomicBool>,
     let dist = root.join("frontend/dist/index.html");
     // 依赖/源码更新会改变指纹；已有匹配构建直接复用。
     let mut digest = Sha256::new();
+    digest.update(fingerprint(&root).as_bytes());
     for path in ["frontend/package-lock.json", "frontend/package.json", "gui.py"] { if let Ok(bytes) = fs::read(root.join(path)) { digest.update(bytes); } }
     fn source_hash(path: &Path, digest: &mut Sha256) -> Result<()> {
         if !path.is_dir() { return Ok(()); }
@@ -301,6 +334,29 @@ mod tests {
         assert!(text.contains("av==10.0.0"));
         assert!(compatible_requirements(text,true,true).contains("pywin32==301"));
     }
+    #[test]
+    #[ignore = "imports dependencies from an explicitly supplied local uv project"]
+    fn real_modern_project_probe_loads_runtime_compatibility_layer() {
+        let python = PathBuf::from(env::var_os("ALAS_UV_TEST_PYTHON").expect("ALAS_UV_TEST_PYTHON"));
+        let root = PathBuf::from(env::var_os("ALAS_UV_TEST_PROJECT").expect("ALAS_UV_TEST_PROJECT"));
+        assert!(crate::uv_runtime::is_project(&root));
+        assert!(usable_python(&python, &root, &AtomicBool::new(false)).unwrap());
+    }
+
+    #[test]
+    #[ignore = "prepares the explicitly selected local project without launching its backend"]
+    fn prepare_local_uv_project_without_launching_backend() {
+        let root = azurpilot_repo_dir();
+        assert!(crate::uv_runtime::is_project(&root));
+        assert!(env::var_os("ALAS_LAUNCHER_DATA_DIR").is_some());
+        let cancel = Arc::new(AtomicBool::new(false));
+        let sources = Preferences::default();
+        let python = prepare_python(&root, &sources, cancel.clone(), &mut |_| {}, false).unwrap();
+        build_frontend(&python, &sources, cancel, &mut |_| {}).unwrap();
+        assert!(python.is_file());
+        assert!(runtime_record().is_file());
+    }
+
     #[test]
     fn normal_requirements_keep_project_versions() {
         assert_eq!(compatible_requirements("numpy==2.0\nrequests==2.32",false,false),"numpy==2.0\nrequests==2.32\n");

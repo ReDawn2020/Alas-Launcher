@@ -8,16 +8,20 @@
 
 1. 命令行参数 `--repo-dir <目录>`（相对路径以启动目录为基准）；
 2. 环境变量 `ALAS_REPO_DIR`，其次 `AZURPILOT_REPO_DIR`；
-3. 可执行文件相邻的 `Alas`、`../Alas`、当前目录、当前目录下的 `Alas`；
-4. debug 构建额外尝试仓库根目录相邻的 `../Alas`。
+3. 可执行文件所在目录本身、相邻的 `Alas` 子目录；macOS 还检查可执行文件的 `../Alas`；
+4. debug 构建额外尝试启动器源码根目录相邻的 `../Alas`。
 
-命中条件是目录下存在 `gui.py`。都未命中时回退到启动器私有目录的 `backend` 子目录（通常为空，用于引导用户填写仓库地址）。
+自动命中条件是目录下存在 `gui.py`。都未命中时回退到可执行文件相邻的 `Alas` 子目录，供填写地址后克隆。显式传入的目录直接作为目标，不泛搜当前目录或其他磁盘。
+
+## 私有数据目录
+
+默认使用启动器可执行文件相邻的 `.alas`，可由 `ALAS_LAUNCHER_DATA_DIR` 指定独立目录；仅无法取得可执行文件路径时才回退到系统本地数据目录。以下以 `<data>` 表示该目录。
 
 ## 代码仓库设置
 
-设置页的“代码仓库”可编辑仓库地址与分支，保存在启动器私有目录
-`%LOCALAPPDATA%\AlasLauncher\repositories\<key>.json`（`<key>` 为仓库路径的 SHA-256 前 20 位），
-**不写入** `.git/config`。首次打开时默认读取本地 `origin` 与当前分支。
+设置页的“代码仓库”可编辑仓库地址与分支，保存在
+`<data>/repositories/<key>.json`（`<key>` 为仓库路径的 SHA-256 前 20 位），
+**不写入** `.git/config`。已有仓库可继续读取原 origin 和当前分支；未保存地址时界面保持空白。
 
 - 保存只更新启动器自己的设置，**不立即拉取**；下次启动时才应用。
 - 更新只允许 **fast-forward**；检测到工作区有未提交或未跟踪改动、游离提交、或本地与目标分支分叉时自动跳过，绝不 `reset` 或覆盖本地提交。
@@ -25,7 +29,7 @@
 
 ## 环境准备
 
-启动器在私有目录 `%LOCALAPPDATA%\AlasLauncher` 下保存工具、Python 环境与兼容依赖，不污染系统，也不向 Alas 仓库写入引导文件。
+启动器在 `<data>` 下保存工具、Python 环境与兼容依赖，不污染系统，也不向 Alas 仓库写入引导文件。
 
 ### 运行工具（Git / ADB）
 
@@ -34,14 +38,18 @@
 
 ### Python 与依赖
 
-按 `ALAS_PYTHON`、仓库配置、`toolkit/python.exe`、`.venv`、私有运行时的顺序查找可用解释器，并通过一次导入探针验证 `uvicorn`、`numpy`、`av`、`cnocr` 等依赖是否就绪。命中兼容解释器则直接复用，不改装已安装的包。
+仓库同时存在 `pyproject.toml` 和 `uv.lock` 时使用 uv 模式：
 
-没有可用解释器时，用私有目录内的 `micromamba` 创建隔离环境：
+- 自动下载固定版本 uv 0.13.5，校验 wheel 的 SHA-256 后提取独立程序，放入 `<data>/tools/uv/0.13.5/`。不依赖系统 Python、PATH 中的 uv 或原 Python 3.7 toolkit。
+- Python 下载与缓存分别放入 `<data>/tools/python/`、`<data>/tools/uv-cache/`。
+- 环境位于 `<data>/environments/<仓库标识>/uv-<依赖指纹>/`，指纹包含 `pyproject.toml`、`uv.lock`、可选 `uv.toml` 与 `.python-version`。不使用或改装仓库 `.venv`。
+- 每次启动运行 `uv sync --locked --no-dev --no-default-groups`。uv 验证完整的 `requires-python` 范围，包括补丁版本；旧锁文件或范围外解释器会导致准备失败。`ALAS_PYTHON` 可指定解释器，但仍须符合项目约束，依赖同步到私有环境。
+- 同步后执行实际导入检查。对当前 Alas，先加载现有设备兼容层，再检查 Web 服务、图像和 OCR 依赖；不依赖 MXNet。
+- 失败或取消保留已有环境、缓存和源码；显式修复会先归档对应的私有环境，再重新同步。
 
-- 新版 Alas：`python=3.11` + `pip`；
-- 旧版 Alas（`requirements.txt` 含 `mxnet==1.6` 或 `numpy==1.16`）：`python=3.7`，并把 `numpy` 钉到 `1.18.5`、`av` 钉到 `8.1.0`、`requests` 钉到 `2.22.0`，用 conda 装 `numpy`/`av` 后 pip 其余。旧版 MXNet 依赖无原生 ARM 包，仅支持 x86_64。
+没有上述项目文件的仓库保留原 requirements 兼容模式：按 `ALAS_PYTHON`、仓库配置、`toolkit/python.exe`、`.venv`、私有运行时的顺序查找解释器，并实际导入依赖。兼容解释器直接复用，不改装已安装的包。没有可用解释器时，用私有 micromamba 创建环境：普通 requirements 项目使用 Python 3.11；旧版 Alas（含 `mxnet==1.6` 或 `numpy==1.16`）使用 Python 3.7，并适配 NumPy、av 和 requests 版本。旧 MXNet 无原生 ARM 包。
 
-依赖安装使用临时生成的兼容清单 `requirements-compatible.txt`（位于私有目录），**不修改**原 `requirements.txt`。所有版本约束只改内存，不写回仓库。
+requirements 模式使用私有目录内临时生成的 `requirements-compatible.txt`，不修改原 `requirements.txt`。uv 模式只读取项目声明和锁文件，不自动改锁。
 
 ### 前端构建
 
@@ -60,7 +68,9 @@
 
 ## 下载源
 
-设置页可分别选择 Git/ADB 组件、Python、Node.js、PyPI 的来源；默认 `自动` 在“系统简体中文 + 北京时间”时优先国内镜像（CNB / npmmirror / 阿里云），否则走官方源。所有来源共用同一组 SHA-256 摘要，失败时按顺序回退。
+设置页可分别选择 Git/ADB 组件、Python、Node.js、PyPI 的来源；默认 `自动` 在“系统简体中文 + 北京时间”时优先国内镜像（CNB / npmmirror / 阿里云），否则走官方源。带摘要的工具下载使用同一组 SHA-256，失败时回退。
+
+uv 引导包使用所选 PyPI 镜像并回退官方源，Python 下载使用所选 Python 镜像并回退官方源。uv 项目的包索引与下载地址由项目配置和锁文件决定，启动器的 PyPI 选择不会改写它们；切换项目索引需要开发者显式重锁。已配置的本地代理仍应用于同步进程。
 
 ## 兼容桥
 
@@ -77,10 +87,10 @@
 | 项 | Windows | macOS | Linux |
 |---|---|---|---|
 | 窗口/托盘/通知 | 原生 Win32 托盘菜单 | 原生菜单，隐藏 Dock 图标 | 隐藏窗口 |
-| Python 自动安装 | micromamba（x64 可用旧版 3.7） | 同上 | 同上 |
+| Python 自动安装 | uv 项目按锁文件；旧版用 micromamba | 同左 | 同左 |
 | 旧版 Alas（MXNet 3.7） | 仅 x86_64 | 不支持 | 仅 x86_64 |
 
-三平台均可通过 `ALAS_PYTHON` 指定已有兼容解释器，绕过自动安装。
+uv 引导支持三平台的 x64 / ARM64；项目能否安装仍取决于锁定依赖是否提供对应平台的发行包。三平台均可通过 `ALAS_PYTHON` 指定解释器；uv 模式仍需符合项目版本范围并同步私有环境。
 
 ## 启动 / 停止
 
@@ -93,3 +103,13 @@
 见仓库根 `README.md` 的“构建与验证”一节。要点：生产构建需先
 `npm --prefix frontend run build`，再 `cargo build --release --features custom-protocol`；
 Windows 构建的 manifest 要求管理员权限，本地会弹 UAC。
+
+需要单独验证 uv 项目环境时，可显式运行以下 ignored 测试。先选择真实开发仓库与独立的数据目录；该入口仅准备 Python 和前端，不更新仓库、不启动 `gui.py` 或游戏任务。
+
+```powershell
+$env:ALAS_REPO_DIR = 'C:\path\to\Alas'
+$env:ALAS_LAUNCHER_DATA_DIR = 'C:\path\to\isolated-launcher-data'
+cargo test --locked --features custom-protocol --bin ALASLauncher setup::tests::prepare_local_uv_project_without_launching_backend -- --ignored --exact --test-threads=1
+```
+
+另有 `uv_runtime::tests::real_uv_sync_preserves_project_and_rejects_out_of_range_python`，显式指定 `ALAS_UV_TEST_EXE` 和 `ALAS_UV_TEST_PYTHON` 后可离线验证私有环境、过期锁和解释器范围检查。若宿主不允许子进程写入系统临时目录，可将 `ALAS_UV_TEST_TEMP` 指向工作区内已创建的独立测试目录。

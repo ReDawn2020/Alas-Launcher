@@ -416,3 +416,11 @@ components:
   download_failed: "Cannot download %{component}: %{error}"
   bootstrap_detail: "deploy script · %{file} (%{current}/%{total})"
   bootstrap_failed: "Failed to download %{file}: %{error}"
+
+uv_runtime:
+  unsupported_arch: "Automatic uv setup is not yet supported on this system architecture"
+  archive_invalid: "The executable in the uv package is invalid or incomplete"
+  download_failed: "Unable to obtain a verified uv bootstrap tool. Check the download source or proxy and try again"
+  missing_python: "uv sync succeeded, but Python is missing from the private environment"
+  sync_failed: "uv sync in locked mode failed. Check the project's Python version range, uv.lock, download sources, and proxy. The source code, previous environment, and caches have been preserved"
+  probe_failed: "The project's Python environment failed the actual import check. The previous toolkit and repository files have been preserved"

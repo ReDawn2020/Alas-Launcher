@@ -1,0 +1,8 @@
+*
+!Dockerfile
+!container.py
+!headless.py
+!prepare_native.py
+!verify_compiler.py
+!requirements.lock
+!conda-linux-aarch64.lock

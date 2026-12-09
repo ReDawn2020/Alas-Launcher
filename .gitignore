@@ -36,3 +36,9 @@ AzurLaneAutoScript.app/
 # Icon backups and intermediate renders.
 /icons/*.bak
 /icons/icon-256.png
+
+# Headless Docker local configuration and persistent runtime data.
+/docker/linux-arm64/.env
+/docker/linux-arm64/data/
+/docker/linux-arm64/secrets/
+/docker/linux-arm64/__pycache__/

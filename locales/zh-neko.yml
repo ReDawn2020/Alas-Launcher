@@ -413,3 +413,11 @@ components:
   download_failed: "下载 %{component} 失败了喵：%{error}"
   bootstrap_detail: "deploy 脚本 · %{file}（%{current}/%{total}）喵~"
   bootstrap_failed: "下载 %{file} 失败了喵呜：%{error} (｡•́︿•̀｡)"
+
+uv_runtime:
+  unsupported_arch: "这个系统架构暂时还不支持自动准备 uv 喵"
+  archive_invalid: "uv 安装包的程序入口无效或不完整喵"
+  download_failed: "没能获取已校验的 uv 引导工具，请检查下载源或代理后再试一次喵"
+  missing_python: "uv 同步成功啦，但私有环境里还缺少 Python 喵"
+  sync_failed: "uv 锁定同步失败了喵。请检查项目 Python 版本范围、uv.lock、下载源和代理；源码、旧环境与缓存都已保留喵"
+  probe_failed: "项目 Python 环境没能通过实际导入检查，旧 toolkit 与仓库文件都已保留喵"

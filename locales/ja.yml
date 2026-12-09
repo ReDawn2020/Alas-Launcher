@@ -416,3 +416,11 @@ components:
   download_failed: "%{component} のダウンロードに失敗しました：%{error}"
   bootstrap_detail: "deploy スクリプト · %{file}（%{current}/%{total}）"
   bootstrap_failed: "%{file} のダウンロードに失敗：%{error}"
+
+uv_runtime:
+  unsupported_arch: "このシステムのアーキテクチャでは、uv の自動セットアップにまだ対応していません"
+  archive_invalid: "uv パッケージ内の実行ファイルが無効または不完全です"
+  download_failed: "検証済みの uv ブートストラップツールを取得できません。ダウンロード元またはプロキシを確認してから再試行してください"
+  missing_python: "uv の同期は成功しましたが、専用環境に Python がありません"
+  sync_failed: "uv のロックモードでの同期に失敗しました。プロジェクトの Python バージョン範囲、uv.lock、ダウンロード元、プロキシを確認してください。ソースコード、以前の環境、キャッシュは保持されています"
+  probe_failed: "プロジェクトの Python 環境が実際のインポート検証に失敗しました。以前の toolkit とリポジトリのファイルは保持されています"

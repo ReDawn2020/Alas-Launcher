@@ -1,0 +1,21 @@
+# ARM64 compatibility overlay for the existing MXNet/CnOCR 1.x backend.
+# The backend's original requirements.txt is not changed.
+numpy==1.19.5
+scipy==1.7.3
+pandas==1.3.5
+Pillow==9.5.0
+matplotlib==3.5.3
+# cv2 and its C++ libraries are provided together by the Conda lock.
+lxml==4.9.4
+PyYAML==6.0.1
+requests==2.22.0
+urllib3==1.25.11
+idna==2.8
+mxnet==1.5.1
+cnocr==1.2.2
+av==10.0.0
+# Legacy PyAV/PyYAML/psutil build tools compatible with Python 3.7.
+pip==23.1.2
+setuptools==67.8.0
+wheel==0.41.3
+Cython==0.29.37
