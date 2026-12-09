@@ -174,14 +174,42 @@ pub(crate) fn configure_python_child(command: &mut Command, private: &Path, fing
         .env("ALAS_UV", tools.join(format!("tools/uv/{UV_VERSION}/{}", if cfg!(windows) { "uv.exe" } else { "uv" })));
 }
 
+fn base_home_exists(environment: &Path) -> Result<bool> {
+    let config = match fs::read_to_string(environment.join("pyvenv.cfg")) {
+        Ok(config) => config,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error.into()),
+    };
+    let home = config.lines().filter_map(|line| line.split_once('='))
+        .find_map(|(key, value)| (key.trim() == "home").then(|| PathBuf::from(value.trim())));
+    // 固定 uv 写入绝对 home；不能按启动器的工作目录猜测相对值。
+    let Some(home) = home.filter(|home| home.is_absolute()) else { return Ok(false); };
+    match fs::metadata(home) {
+        Ok(metadata) => Ok(metadata.is_dir()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error.into()),
+    }
+}
+
 /// uv 在发现失效环境时可能直接移除并重建；先保留原目录，失败和取消也能找回。
 /// Windows 的 uv trampoline 还可能内嵌基础解释器路径，不能仅改 pyvenv.cfg。
 fn preserve_unusable_environment(private: &Path, name: &str, cancel: &AtomicBool, force: bool) -> Result<Option<PathBuf>> {
     ensure_not_cancelled(cancel)?;
     let environment = components::secure_target(private, name)?;
-    if !environment.exists() { return Ok(None); }
+    match fs::metadata(&environment) {
+        Ok(_) => {},
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    }
     let executable = python(&environment);
-    if !force && environment.join("pyvenv.cfg").is_file() && executable.is_file() {
+    let executable_exists = if !force && base_home_exists(&environment)? {
+        match fs::metadata(&executable) {
+            Ok(metadata) => metadata.is_file(),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+            Err(error) => return Err(error.into()),
+        }
+    } else { false };
+    if executable_exists {
         let mut probe = Command::new(&executable);
         probe.args(["-I", "-B", "-c", "import os,sys; raise SystemExit(sys.prefix == sys.base_prefix or not os.path.isfile(sys._base_executable) or not os.path.samefile(sys.prefix, sys.argv[1]))"])
             .arg(&environment);
@@ -257,6 +285,19 @@ mod tests {
         let third = fingerprint(temp.path());
         assert_ne!(second, third);
         assert_ne!(environment(temp.path(), &first), environment(temp.path(), &third));
+    }
+
+    #[test]
+    fn base_home_check_uses_configured_absolute_directory() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().join("base Python #=copy");
+        fs::create_dir(&base).unwrap();
+        fs::write(temp.path().join("pyvenv.cfg"), format!("home = {}\nimplementation = CPython\n", base.display())).unwrap();
+        assert!(base_home_exists(temp.path()).unwrap());
+        fs::write(temp.path().join("pyvenv.cfg"), format!("home = {}\n", base.join("missing").display())).unwrap();
+        assert!(!base_home_exists(temp.path()).unwrap());
+        fs::write(temp.path().join("pyvenv.cfg"), "home = relative-base\n").unwrap();
+        assert!(!base_home_exists(temp.path()).unwrap());
     }
 
     #[test]
