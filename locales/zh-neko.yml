@@ -14,7 +14,7 @@ splash:
   log_failed: "启动器日志抓取失败了喵呜：(qwq)"
   webui_init: "本地 Web 界面正在热身伸懒腰，准备好就飞奔出来喵~(>ω<)"
   webui_init_slow: "本地 Web 界面还在揉眼睛，通常需要几秒钟喵~ 稍等一下就会跳出来见主人啦(*/ω＼*)"
-  brand: "AzurPilot 喵呜~"
+  brand: "ALAS++ 喵呜~"
   starting_backend: "后端小猫正在开机叫醒中喵... (๑•̀ㅂ•́)و✧"
   startup_complete: "启动大成功！好耶喵！(≧∇≦)/"
 
@@ -26,7 +26,7 @@ setup:
   fetching_patches: "正在追赶抓取最新小补丁喵~ (>ω<)"
   syncing: "同步步步中喵~ (=・ω・=)"
   installing_deps: "组装依赖小玩具喵(,,• ֊ •,,)"
-  verifying_deps: "正在认真核对 AzurPilot 运行所需的小猫依赖包喵~ (ฅ'ω'ฅ)"
+  verifying_deps: "正在认真核对 ALAS++ 运行所需的小猫依赖包喵~ (ฅ'ω'ฅ)"
   syncing_deps: "依赖包同步对齐中喵... (๑•̀ㅂ•́)و✧"
   finishing: "马上就大功告成啦喵！(≧∇≦)/"
   ready_to_launch: "本地界面打扮好啦，马上为主人的主窗口拉开帷幕喵~ (,,• ֊ •,,)"
@@ -52,12 +52,12 @@ setup:
   connecting: "正在悄悄连线本地服务喵... (,,• ֊ •,,)"
   connection_failed: "呜喵~ 连线断掉了喵！(｡•́︿•̀｡)"
   cancel_cleaning: "启动被主人叫停啦，猫猫正在把打翻的东西收拾干净喵~(qwq)"
-  update_failed: "更新 AzurPilot 绊倒了喵呜！(qwq)"
+  update_failed: "更新 ALAS++ 绊倒了喵呜！(qwq)"
   deps_failed: "依赖包拼装失败了喵呜(｡•́︿•̀｡)"
   code_update: "代码换新衣喵"
   deps_update: "依赖大更新喵"
   retry_detail: "重试失败了喵呜 (%{count}/%{max})，猫猫缓1秒后再扑上去一次：%{error} (qwq)"
-  retrying_update: "重新扑向 AzurPilot 更新喵！(๑•̀ㅂ•́)و✧"
+  retrying_update: "重新扑向 ALAS++ 更新喵！(๑•̀ㅂ•́)و✧"
   retrying_deps: "重新组装依赖小零件喵~"
   uv_parsing: "uv 猫猫正在飞速解析同步依赖，主人稍等片刻喵~ (ฅ'ω'ฅ)"
   uv_syncing: "uv 正在同步依赖零件，已经跑了约 %{secs} 秒喵~ (>ω<)"
@@ -132,7 +132,7 @@ dialog:
 tray:
   toggle_visibility: "钻出 / 躲藏喵"
   quit: "告退喵 (qwq)"
-  tooltip: "AzurPilot 猫猫端喵 (ฅ'ω'ฅ)"
+  tooltip: "ALAS++ 猫猫端喵 (ฅ'ω'ฅ)"
   scheduler_failed: "调度器小猫手忙脚乱出错了喵呜：%{error} (｡•́︿•̀｡)"
 
 titlebar:
@@ -149,9 +149,9 @@ titlebar:
   maximize_window: "最大化窗口喵"
 
 error_page:
-  title: "AzurPilot 后端小猫失联了喵(qwq)"
+  title: "ALAS++ 后端小猫失联了喵(qwq)"
   heading: "后端小猫连不上喵！"
-  description: "启动器没有连上本地 AzurPilot WebUI 喵。后端可能还在热身、已经溜走了，或者是端口被其他程序占用了喵！(｡•́︿•̀｡)"
+  description: "启动器没有连上本地 ALAS++ WebUI 喵。后端可能还在热身、已经溜走了，或者是端口被其他程序占用了喵！(｡•́︿•̀｡)"
   address: "窝点地址喵"
   error_label: "故障原因喵"
   retry: "再呼叫一次喵！(๑•̀ㅂ•́)و✧"
@@ -172,7 +172,7 @@ notify:
   announcement_app_name: "有重要大公告喵 (>ω<)"
   update_title: "抓到了全新的更新喵~ (≧∇≦)/"
   announcement_title: "快看！有新的大喇叭公告喵~ (=・ω・=)"
-  default_title: "AzurPilot 猫猫广播喵"
+  default_title: "ALAS++ 猫猫广播喵"
   default_body: "主人有一条新通知喵~ (,,• ֊ •,,)"
   open: "戳开看看喵！(>ω<)"
 

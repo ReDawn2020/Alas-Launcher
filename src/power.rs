@@ -122,7 +122,7 @@ mod imp {
             // 断言 ID 由 IOKit 持有，不受 CFString 释放影响。
             unsafe {
                 let assertion_type = create(b"PreventUserIdleSystemSleep\0");
-                let label = create(b"AzurPilot Launcher\0");
+                let label = create(b"ALAS++ Launcher\0");
                 if assertion_type.is_null() || label.is_null() {
                     if !assertion_type.is_null() {
                         CFRelease(assertion_type.cast());
@@ -188,7 +188,7 @@ mod imp {
                 .arg("--what")
                 .arg("sleep")
                 .arg("--who")
-                .arg("AzurPilot Launcher")
+                .arg("ALAS++ Launcher")
                 .arg("--why")
                 .arg("User requested to prevent system sleep")
                 .arg("--")

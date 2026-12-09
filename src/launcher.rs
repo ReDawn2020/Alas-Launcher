@@ -1068,7 +1068,7 @@ pub(crate) fn run() -> Result<()> {
             if !minimized { show_launcher_home(app.handle())?; }
             if preview_deploy {
                 controller.change(|model| { model.view.update_checked = true; model.view.deployment_required = true; model.touch(); });
-                if let Some(window) = app.get_webview_window("launcher") { window.set_title("AzurPilot Debug")?; }
+                if let Some(window) = app.get_webview_window("launcher") { window.set_title("ALAS++ Debug")?; }
                 show_launcher_home(app.handle())?;
             } else { controller.check(auto_start)?; }
             let ctrl_controller = controller.clone();
@@ -1143,7 +1143,7 @@ fn create_tray(app: &mut tauri::App) -> Result<()> {
     app.manage(crate::tray_menu::TrayMenuState::default());
     let builder = TrayIconBuilder::with_id("main-tray")
         .icon(tray_icon_for_platform())
-        .tooltip("AzurPilot")
+        .tooltip("ALAS++")
         .show_menu_on_left_click(cfg!(target_os = "macos"))
         .on_menu_event(|app, event| {
             crate::tray_menu::handle_tray_menu_action(app, event.id().as_ref());

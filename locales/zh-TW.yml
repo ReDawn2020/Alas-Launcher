@@ -14,7 +14,7 @@ splash:
   log_failed: "啟動器日誌下載失敗："
   webui_init: "本機 Web 介面正在初始化，準備就緒後將自動開啟視窗。"
   webui_init_slow: "本機 Web 介面正在初始化，這通常需要幾秒鐘時間。準備就緒後將自動開啟視窗。"
-  brand: "AzurPilot"
+  brand: "ALAS++"
   starting_backend: "啟動後端服務中..."
   startup_complete: "啟動完成！"
 
@@ -26,7 +26,7 @@ setup:
   fetching_patches: "正在取得最新修補程式"
   syncing: "同步中..."
   installing_deps: "安裝依賴函式庫"
-  verifying_deps: "正在驗證 AzurPilot 執行所需的 Python 依賴套件。"
+  verifying_deps: "正在驗證 ALAS++ 執行所需的 Python 依賴套件。"
   syncing_deps: "同步依賴套件中..."
   finishing: "完成啟動"
   ready_to_launch: "本機介面已準備就緒，即將開啟主視窗。"
@@ -52,12 +52,12 @@ setup:
   connecting: "正在連線本機服務..."
   connection_failed: "連線失敗"
   cancel_cleaning: "啟動已取消，正在清理環境"
-  update_failed: "更新 AzurPilot 失敗"
+  update_failed: "更新 ALAS++ 失敗"
   deps_failed: "更新依賴函式庫失敗"
   code_update: "程式碼更新"
   deps_update: "依賴更新"
   retry_detail: "重試失敗 (%{count}/%{max})，1秒後再次嘗試：%{error}"
-  retrying_update: "正在更新 AzurPilot"
+  retrying_update: "正在更新 ALAS++"
   retrying_deps: "安裝依賴函式庫"
   uv_parsing: "uv 正在解析並同步依賴，請稍候。"
   uv_syncing: "uv 正在同步依賴，已執行約 %{secs} 秒。"
@@ -132,7 +132,7 @@ dialog:
 tray:
   toggle_visibility: "顯示 / 隱藏"
   quit: "退出"
-  tooltip: "AzurPilot"
+  tooltip: "ALAS++"
   scheduler_failed: "排程器操作失敗：%{error}"
 
 titlebar:
@@ -149,9 +149,9 @@ titlebar:
   maximize_window: "最大化視窗"
 
 error_page:
-  title: "AzurPilot 後端連線失敗"
+  title: "ALAS++ 後端連線失敗"
   heading: "後端連線失敗"
-  description: "啟動器沒有連上本機 AzurPilot WebUI。後端可能仍在啟動、已經退出，或者連接埠被其他程式佔用。"
+  description: "啟動器沒有連上本機 ALAS++ WebUI。後端可能仍在啟動、已經退出，或者連接埠被其他程式佔用。"
   address: "位址"
   error_label: "錯誤"
   retry: "重試連線"
@@ -172,7 +172,7 @@ notify:
   announcement_app_name: "有新的公告喵"
   update_title: "有新的更新喵~"
   announcement_title: "有新的公告喵~"
-  default_title: "AzurPilot"
+  default_title: "ALAS++"
   default_body: "您有一則新通知"
   open: "開啟"
 

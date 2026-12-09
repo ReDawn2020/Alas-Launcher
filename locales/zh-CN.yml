@@ -14,7 +14,7 @@ splash:
   log_failed: "启动器日志下载失败："
   webui_init: "本地 Web 界面正在初始化，准备就绪后将自动打开窗口。"
   webui_init_slow: "本地 Web 界面正在初始化，这通常需要几秒钟时间。准备就绪后将自动打开窗口。"
-  brand: "AzurPilot"
+  brand: "ALAS++"
   starting_backend: "启动后端服务中..."
   startup_complete: "启动完成！"
 
@@ -26,7 +26,7 @@ setup:
   fetching_patches: "正在获取最新补丁包"
   syncing: "同步中..."
   installing_deps: "安装依赖库"
-  verifying_deps: "正在验证 AzurPilot 运行所需的 Python 依赖包。"
+  verifying_deps: "正在验证 ALAS++ 运行所需的 Python 依赖包。"
   syncing_deps: "同步依赖包中..."
   finishing: "完成启动"
   ready_to_launch: "本地界面已准备就绪，即将打开主窗口。"
@@ -52,12 +52,12 @@ setup:
   connecting: "正在连接本地服务..."
   connection_failed: "连接失败"
   cancel_cleaning: "启动已取消，正在清理环境"
-  update_failed: "更新 AzurPilot 失败"
+  update_failed: "更新 ALAS++ 失败"
   deps_failed: "更新依赖库失败"
   code_update: "代码更新"
   deps_update: "依赖更新"
   retry_detail: "重试失败 (%{count}/%{max})，1秒后再次尝试：%{error}"
-  retrying_update: "正在更新 AzurPilot"
+  retrying_update: "正在更新 ALAS++"
   retrying_deps: "安装依赖库"
   uv_parsing: "uv 正在解析和同步依赖，请稍候。"
   uv_syncing: "uv 正在同步依赖，已运行约 %{secs} 秒。"
@@ -132,7 +132,7 @@ dialog:
 tray:
   toggle_visibility: "显示 / 隐藏"
   quit: "退出"
-  tooltip: "AzurPilot"
+  tooltip: "ALAS++"
   scheduler_failed: "调度器操作失败：%{error}"
 
 titlebar:
@@ -149,9 +149,9 @@ titlebar:
   maximize_window: "最大化窗口"
 
 error_page:
-  title: "AzurPilot 后端连接失败"
+  title: "ALAS++ 后端连接失败"
   heading: "后端连接失败"
-  description: "启动器没有连上本地 AzurPilot WebUI。后端可能仍在启动、已经退出，或者端口被其他程序占用。"
+  description: "启动器没有连上本地 ALAS++ WebUI。后端可能仍在启动、已经退出，或者端口被其他程序占用。"
   address: "地址"
   error_label: "错误"
   retry: "重试连接"
@@ -172,7 +172,7 @@ notify:
   announcement_app_name: "有新的公告喵"
   update_title: "有新的更新喵~"
   announcement_title: "有新的公告喵~"
-  default_title: "AzurPilot"
+  default_title: "ALAS++"
   default_body: "您有一条新通知"
   open: "打开"
 

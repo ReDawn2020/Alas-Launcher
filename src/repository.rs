@@ -43,7 +43,17 @@ pub(crate) fn repository_key(root: &Path) -> String {
 fn settings_path(root: &Path) -> PathBuf { data_dir().join("repositories").join(format!("{}.json", repository_key(root))) }
 
 /// IPC 返回值仅包含可展示的仓库地址和分支，绝不返回 HTTP 令牌/密码。
-pub(crate) fn get() -> Result<Repository> { get_at(&crate::setup::azurpilot_repo_dir()) }
+/// 只回显用户显式保存过的地址；未保存时返回空，绝不把某个目录里已存在
+/// 仓库的 origin 当作“已填写地址”自动填入，保证全新部署从空白引导开始。
+pub(crate) fn get() -> Result<Repository> {
+    let root = crate::setup::azurpilot_repo_dir();
+    if let Ok(bytes) = fs::read(settings_path(&root)) {
+        let mut value: Repository = serde_json::from_slice(&bytes).map_err(|_| anyhow!("仓库设置文件无效"))?;
+        value.url = sanitize_url(&value.url);
+        return Ok(value);
+    }
+    Ok(Repository { url: String::new(), branch: String::new() })
+}
 
 pub(crate) fn set(value: Repository) -> Result<Repository> {
     set_at(&crate::setup::azurpilot_repo_dir(), value)

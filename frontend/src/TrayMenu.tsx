@@ -90,7 +90,7 @@ export function TrayMenu() {
     <nav
       className={styles.menu}
       role="menu"
-      aria-label="AzurPilot"
+      aria-label="ALAS++"
       data-motion={motion ? "on" : "off"}
       style={motion ? undefined : { animation: "none" }}
     >

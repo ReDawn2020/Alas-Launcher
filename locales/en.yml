@@ -14,7 +14,7 @@ splash:
   log_failed: "Launcher log download failed: "
   webui_init: "The local web interface is initializing. The window will open automatically when ready."
   webui_init_slow: "The local web interface is initializing. This usually takes a few seconds. The window will open automatically when ready."
-  brand: "AzurPilot"
+  brand: "ALAS++"
   starting_backend: "Starting backend service..."
   startup_complete: "Startup complete!"
 
@@ -26,7 +26,7 @@ setup:
   fetching_patches: "Fetching latest patches"
   syncing: "Syncing..."
   installing_deps: "Installing dependencies"
-  verifying_deps: "Verifying Python dependencies required by AzurPilot."
+  verifying_deps: "Verifying Python dependencies required by ALAS++."
   syncing_deps: "Syncing dependencies..."
   finishing: "Finishing startup"
   ready_to_launch: "Local interface is ready. The main window will open shortly."
@@ -52,12 +52,12 @@ setup:
   connecting: "Connecting to local service..."
   connection_failed: "Connection failed"
   cancel_cleaning: "Startup cancelled, cleaning environment"
-  update_failed: "Failed to update AzurPilot"
+  update_failed: "Failed to update ALAS++"
   deps_failed: "Failed to update dependencies"
   code_update: "Code update"
   deps_update: "Dependency update"
   retry_detail: "Retry failed (%{count}/%{max}), retrying in 1 second: %{error}"
-  retrying_update: "Updating AzurPilot"
+  retrying_update: "Updating ALAS++"
   retrying_deps: "Installing dependencies"
   uv_parsing: "uv is resolving and syncing dependencies, please wait."
   uv_syncing: "uv is syncing dependencies, running for about %{secs} seconds."
@@ -132,7 +132,7 @@ dialog:
 tray:
   toggle_visibility: "Show / Hide"
   quit: "Quit"
-  tooltip: "AzurPilot"
+  tooltip: "ALAS++"
   scheduler_failed: "Scheduler operation failed: %{error}"
 
 titlebar:
@@ -149,9 +149,9 @@ titlebar:
   maximize_window: "Maximize window"
 
 error_page:
-  title: "AzurPilot - Backend connection failed"
+  title: "ALAS++ - Backend connection failed"
   heading: "Backend connection failed"
-  description: "The launcher could not connect to the local AzurPilot WebUI. The backend may still be starting, has exited, or the port is occupied by another program."
+  description: "The launcher could not connect to the local ALAS++ WebUI. The backend may still be starting, has exited, or the port is occupied by another program."
   address: "Address"
   error_label: "Error"
   retry: "Retry connection"
@@ -172,7 +172,7 @@ notify:
   announcement_app_name: "New announcement"
   update_title: "New update available~"
   announcement_title: "New announcement~"
-  default_title: "AzurPilot"
+  default_title: "ALAS++"
   default_body: "You have a new notification"
   open: "Open"
 

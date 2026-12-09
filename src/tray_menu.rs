@@ -115,7 +115,7 @@ fn notify_failure(app: &tauri::AppHandle, error: &str) {
     if let Err(failure) = app
         .notification()
         .builder()
-        .title("AzurPilot")
+        .title("ALAS++")
         .body(&message)
         .show()
     {

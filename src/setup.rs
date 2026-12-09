@@ -21,7 +21,9 @@ pub fn azurpilot_repo_dir() -> PathBuf {
         let cwd = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
         if let Some(path) = explicit { return if path.is_absolute() { path } else { cwd.join(path) }; }
         let exe = env::current_exe().ok().and_then(|path| path.parent().map(Path::to_owned)).unwrap_or_else(|| cwd.clone());
-        let mut candidates = vec![exe.clone(), exe.join("Alas"), exe.join("../Alas"), cwd.clone(), cwd.join("Alas")];
+        // 只认 exe 所在目录与其相邻的 `Alas`，不再泛搜上一级/当前目录，
+        // 避免便携包在新电脑上误命中其他盘已有的 Alas 仓库。
+        let mut candidates = vec![exe.clone(), exe.join("Alas")];
         #[cfg(debug_assertions)]
         candidates.push(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../Alas"));
         #[cfg(target_os = "macos")]
