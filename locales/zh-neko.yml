@@ -279,6 +279,8 @@ launcher:
   settings_repository_dir_saved: "安装目录已保存喵，重启启动器就生效喵！"
   settings_repository_dir_pick: "浏览喵…"
   settings_repository_dir_clear: "清除喵"
+  settings_repository_dir_existing: "检测到里面已经有设置/环境/源码喵，保存后直接继承，不会重复下载喵~"
+  settings_repository_dir_new: "没检测到现有安装喵，第一次启动会克隆源码并下载依赖喵。"
   settings_group_launcher_update: "启动器更新喵"
   settings_launcher_update_current: "当前版本喵"
   settings_launcher_update_latest: "最新版本喵"

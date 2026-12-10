@@ -281,6 +281,8 @@ launcher:
   settings_repository_dir_saved: "Install directory saved; restart the launcher to apply."
   settings_repository_dir_pick: "Browse…"
   settings_repository_dir_clear: "Clear"
+  settings_repository_dir_existing: "Existing settings, environment or source detected; they will be reused without re-downloading."
+  settings_repository_dir_new: "No existing installation detected; source will be cloned and dependencies downloaded on first start."
   settings_group_launcher_update: "Launcher update"
   settings_launcher_update_current: "Current version"
   settings_launcher_update_latest: "Latest version"

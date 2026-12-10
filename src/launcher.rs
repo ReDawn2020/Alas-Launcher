@@ -965,17 +965,22 @@ struct RepositoryDirectory {
     data_dir: String,
     /// 目标 Alas 目录不完整时的提示；正常为 null。
     warning: Option<String>,
+    /// 该目录里已有的文件/记录，用于确认“直接继承、不重复下载”。
+    detected: Option<crate::repository::DirectoryState>,
 }
 
 fn repository_directory_snapshot() -> RepositoryDirectory {
     let resolved = crate::setup::azurpilot_repo_dir();
+    let saved = crate::repository::saved_portable_root();
+    let base = saved.clone().unwrap_or_else(|| {
+        resolved.parent().map(std::path::Path::to_owned).unwrap_or_else(|| resolved.clone())
+    });
     RepositoryDirectory {
-        saved: crate::repository::saved_portable_root()
-            .map(|path| path.to_string_lossy().into_owned())
-            .unwrap_or_default(),
+        saved: saved.map(|path| path.to_string_lossy().into_owned()).unwrap_or_default(),
         warning: crate::setup::repository_warning(&resolved),
         resolved: resolved.to_string_lossy().into_owned(),
         data_dir: crate::repository::data_dir().to_string_lossy().into_owned(),
+        detected: base.is_dir().then(|| crate::repository::inspect_directory(&base)),
     }
 }
 

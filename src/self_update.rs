@@ -137,13 +137,14 @@ fn fetch_manifest(source: &str) -> Result<Manifest> {
     let client = crate::http_client::Client::builder()
         .standard_tls()
         .https_only(false)
+        .allow_plain_http()
         .connect_timeout(Duration::from_secs(10))
         .timeout(Duration::from_secs(20))
         .user_agent("AlasLauncher/self-update")
         .build()?;
     let cancel = Arc::new(AtomicBool::new(false));
     let body = crate::http_client::read_limited(client.get(source), 512 * 1024, cancel)
-        .map_err(|_| anyhow!("无法读取启动器更新清单"))?;
+        .map_err(|error| anyhow!("无法读取启动器更新清单：{error}"))?;
     let manifest: Manifest = serde_json::from_slice(&body).context("启动器更新清单格式无效")?;
     if manifest.version.trim().is_empty() || manifest.url.trim().is_empty() || manifest.sha256.trim().len() != 64 {
         bail!("启动器更新清单缺少 version/url/sha256");
@@ -156,6 +157,7 @@ fn download_package(url: &str, digest: &str, target: &Path) -> Result<()> {
     let client = crate::http_client::Client::builder()
         .standard_tls()
         .https_only(url.starts_with("https:"))
+        .allow_plain_http()
         .connect_timeout(Duration::from_secs(15))
         .timeout(Duration::from_secs(30 * 60))
         .user_agent("AlasLauncher/self-update")

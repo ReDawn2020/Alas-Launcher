@@ -47,13 +47,11 @@ fn is_loopback(url: &Url) -> bool {
     })
 }
 
-fn validate_url(url: &Url) -> Result<()> {
-    let local_http =
-        cfg!(any(test, debug_assertions)) && url.scheme() == "http" && is_loopback(url);
-    if (url.scheme() != "https" && !local_http)
-        || !url.username().is_empty()
-        || url.password().is_some()
-    {
+fn validate_url(url: &Url, allow_plain_http: bool) -> Result<()> {
+    let plain_http = allow_plain_http
+        || (cfg!(any(test, debug_assertions)) && url.scheme() == "http" && is_loopback(url));
+    let scheme_ok = url.scheme() == "https" || (url.scheme() == "http" && plain_http);
+    if !scheme_ok || !url.username().is_empty() || url.password().is_some() {
         bail!(t!("network.https_required"));
     }
     Ok(())
@@ -110,6 +108,7 @@ pub(crate) struct Client {
     tls_compatibility: Arc<Mutex<HashMap<String, Instant>>>,
     resolver: Arc<Resolver>,
     standard_tls: bool,
+    allow_plain_http: bool,
 }
 
 pub(crate) struct ClientBuilder {
@@ -130,6 +129,8 @@ pub(crate) struct ClientBuilder {
     standard_tls: bool,
     /// 可选本地代理（如 `http://127.0.0.1:7890`）；设置后所有 TCP 请求经其转发。
     proxy: Option<reqwest::Proxy>,
+    /// 显式允许明文 HTTP（仅用于自建更新清单/安装包这类维护者明确信任的源）。
+    allow_plain_http: bool,
 }
 
 impl Client {
@@ -161,6 +162,7 @@ impl Client {
             client_auth: None,
             standard_tls: false,
             proxy: None,
+            allow_plain_http: false,
         }
     }
 
@@ -177,7 +179,7 @@ impl Client {
         // reqwest 会把 URL 用户信息转成 Authorization 并清空 userinfo，
         // 因而必须在交给 reqwest 之前校验原始地址。
         let validation_error = match &url {
-            Ok(url) => validate_url(url).err().map(|error| error.to_string()),
+            Ok(url) => validate_url(url, self.allow_plain_http).err().map(|error| error.to_string()),
             Err(error) => Some(error.to_string()),
         };
         RequestBuilder {
@@ -242,7 +244,7 @@ impl Client {
     }
 
     async fn execute(&self, mut request: reqwest::Request) -> Result<Response> {
-        validate_url(request.url())?;
+        validate_url(request.url(), self.allow_plain_http)?;
         let started = Instant::now();
         let timeout = request.timeout().copied().unwrap_or(self.timeout);
         let mut redirects = 0;
@@ -334,7 +336,7 @@ impl Client {
             ) {
                 if let Some(location) = response.headers().get(header::LOCATION) {
                     let target = response.url().join(location.to_str()?)?;
-                    validate_url(&target)?;
+                    validate_url(&target, self.allow_plain_http)?;
                     // HTTPS 响应即使指向本机，也禁止降级为明文 HTTP。
                     if request.url().scheme() == "https" && target.scheme() != "https" {
                         bail!(t!("network.https_downgrade"));
@@ -474,6 +476,12 @@ impl ClientBuilder {
         self
     }
 
+    /// 显式允许明文 HTTP 源；只给自更新等自建、维护者信任的地址使用。
+    pub(crate) fn allow_plain_http(mut self) -> Self {
+        self.allow_plain_http = true;
+        self
+    }
+
     pub(crate) fn default_headers(mut self, headers: header::HeaderMap) -> Self {
         self.tcp = self.tcp.default_headers(headers.clone());
         self.plain_tcp = self.plain_tcp.default_headers(headers.clone());
@@ -558,6 +566,7 @@ impl ClientBuilder {
             tls_compatibility: Arc::new(Mutex::new(HashMap::new())),
             resolver: self.resolver,
             standard_tls: self.standard_tls,
+            allow_plain_http: self.allow_plain_http,
         })
     }
 }

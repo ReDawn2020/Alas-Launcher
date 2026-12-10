@@ -110,6 +110,8 @@ export function SettingsDialog({
   repositoryDirSavedLabel,
   repositoryDirPickLabel,
   repositoryDirClearLabel,
+  repositoryDirExistingLabel,
+  repositoryDirNewLabel,
   updateGroupLabel,
   updateCurrentLabel,
   updateLatestLabel,
@@ -161,6 +163,8 @@ export function SettingsDialog({
   repositoryDirSavedLabel: string;
   repositoryDirPickLabel: string;
   repositoryDirClearLabel: string;
+  repositoryDirExistingLabel: string;
+  repositoryDirNewLabel: string;
   updateGroupLabel: string;
   updateCurrentLabel: string;
   updateLatestLabel: string;
@@ -364,6 +368,13 @@ export function SettingsDialog({
                 <p className={styles.repositoryHint}>{repositoryDirHint}</p>
                 {repositoryDirectory?.warning && (
                   <p className={styles.repositoryHint} role="alert">{repositoryDirectory.warning}</p>
+                )}
+                {repositoryDirectory?.detected && (
+                  <p className={styles.repositoryHint}>
+                    {repositoryDirectory.detected.hasGui || repositoryDirectory.detected.hasSettings || repositoryDirectory.detected.hasEnvironment
+                      ? repositoryDirExistingLabel
+                      : repositoryDirNewLabel}
+                  </p>
                 )}
                 {repositoryDirectory && <div className={styles.repositoryForm}>
                   <label className={styles.repositoryField}>

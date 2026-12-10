@@ -280,6 +280,8 @@ launcher:
   settings_repository_dir_saved: "安裝目錄已儲存，重新啟動啟動器後生效。"
   settings_repository_dir_pick: "瀏覽…"
   settings_repository_dir_clear: "清除"
+  settings_repository_dir_existing: "已偵測到該資料夾內的設定/環境/原始碼，儲存後直接繼承，不會重複下載。"
+  settings_repository_dir_new: "未偵測到現有安裝；第一次啟動會複製原始碼並下載相依套件。"
   settings_group_launcher_update: "啟動器更新"
   settings_launcher_update_current: "目前版本"
   settings_launcher_update_latest: "最新版本"

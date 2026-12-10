@@ -280,6 +280,8 @@ launcher:
   settings_repository_dir_saved: "安装目录已保存，重启启动器后生效。"
   settings_repository_dir_pick: "浏览…"
   settings_repository_dir_clear: "清除"
+  settings_repository_dir_existing: "已检测到该目录里的设置/环境/源码，保存后直接继承，不会重复下载。"
+  settings_repository_dir_new: "未检测到现有安装；首次启动会克隆源码并下载依赖。"
   settings_group_launcher_update: "启动器更新"
   settings_launcher_update_current: "当前版本"
   settings_launcher_update_latest: "最新版本"

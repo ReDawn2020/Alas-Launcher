@@ -281,6 +281,8 @@ launcher:
   settings_repository_dir_saved: "インストール先を保存しました。ランチャーの再起動で反映されます。"
   settings_repository_dir_pick: "参照…"
   settings_repository_dir_clear: "クリア"
+  settings_repository_dir_existing: "このフォルダーに既存の設定・環境・ソースを検出しました。保存後はそのまま引き継ぎ、再ダウンロードしません。"
+  settings_repository_dir_new: "既存のインストールは見つかりません。初回起動時にソースをクローンし依存関係をダウンロードします。"
   settings_group_launcher_update: "ランチャーの更新"
   settings_launcher_update_current: "現在のバージョン"
   settings_launcher_update_latest: "最新バージョン"

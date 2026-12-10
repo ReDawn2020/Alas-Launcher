@@ -57,6 +57,8 @@ const keys = [
   "settings_repository_dir_saved",
   "settings_repository_dir_pick",
   "settings_repository_dir_clear",
+  "settings_repository_dir_existing",
+  "settings_repository_dir_new",
   "settings_group_launcher_update",
   "settings_launcher_update_current",
   "settings_launcher_update_latest",

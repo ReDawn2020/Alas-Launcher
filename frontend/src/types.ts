@@ -85,12 +85,26 @@ export interface RepositorySettings {
   branch: string;
 }
 
+/** 安装目录里已有的文件/记录。 */
+export interface DirectoryState {
+  base: string;
+  repository: string;
+  data: string;
+  hasGui: boolean;
+  hasGit: boolean;
+  complete: boolean;
+  hasSettings: boolean;
+  hasEnvironment: boolean;
+  hasTools: boolean;
+}
+
 /** 设置页“指定目录”：saved 为空表示使用 exe 旁的 .alas/Alas，resolved/dataDir 是本次进程实际位置。 */
 export interface RepositoryDirectory {
   saved: string;
   resolved: string;
   dataDir: string;
   warning: string | null;
+  detected: DirectoryState | null;
 }
 
 /** 启动器自更新状态（来自自建清单）。 */

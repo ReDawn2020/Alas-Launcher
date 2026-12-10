@@ -16,6 +16,44 @@ pub(crate) struct Repository { pub url: String, pub branch: String }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum UpdateOutcome { Updated, Current, SkippedNoRepository }
 
+/// 安装目录里已存在的文件/记录，用于设置页确认“直接继承、不重复下载”。
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct DirectoryState {
+    pub base: String,
+    pub repository: String,
+    pub data: String,
+    pub has_gui: bool,
+    pub has_git: bool,
+    pub complete: bool,
+    pub has_settings: bool,
+    pub has_environment: bool,
+    pub has_tools: bool,
+}
+
+pub(crate) fn inspect_directory(base: &Path) -> DirectoryState {
+    let repository = base.join("Alas");
+    let data = base.join(".alas");
+    let has_gui = repository.join("gui.py").is_file();
+    let has_git = repository.join(".git").exists();
+    let manifest = repository.join("pyproject.toml").is_file() && repository.join("uv.lock").is_file()
+        || repository.join("requirements.txt").is_file();
+    let complete = has_gui && manifest && repository.join("module").is_dir();
+    let non_empty = |path: PathBuf| fs::read_dir(path).map(|mut entries| entries.next().is_some()).unwrap_or(false);
+    DirectoryState {
+        base: base.display().to_string(),
+        repository: repository.display().to_string(),
+        data: data.display().to_string(),
+        has_gui,
+        has_git,
+        complete,
+        has_settings: data.join("launcher.db").is_file(),
+        has_environment: non_empty(data.join("environments")),
+        has_tools: non_empty(data.join("tools")),
+    }
+}
+
+
 impl UpdateOutcome {
     pub(crate) fn detail(self) -> &'static str {
         match self {
