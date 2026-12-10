@@ -6,6 +6,7 @@ import {
   type Snapshot,
   type Phase,
   type LauncherSettings,
+  type RepositoryDirectory,
   type RepositorySettings,
 } from "./types";
 import { resolveSettings } from "./settings";
@@ -92,6 +93,24 @@ if (preview && scenario) {
 }
 let previewSettings = resolveSettings();
 let previewRepository: RepositorySettings = { url: "https://example.com/alas.git", branch: "ReDawnUI" };
+let previewDirectory: RepositoryDirectory = {
+  saved: "C:\\ALAS",
+  resolved: "C:\\ALAS\\Alas",
+  dataDir: "C:\\ALAS\\.alas",
+  warning: null,
+  applied: true,
+  detected: {
+    base: "C:\\ALAS",
+    repository: "C:\\ALAS\\Alas",
+    data: "C:\\ALAS\\.alas",
+    hasGui: true,
+    hasGit: true,
+    complete: true,
+    hasSettings: true,
+    hasEnvironment: true,
+    hasTools: true,
+  },
+};
 let previewListener: ((state: Snapshot) => void) | undefined;
 export async function command<T = void>(
   name: string,
@@ -108,6 +127,19 @@ export async function command<T = void>(
     previewRepository = { ...(args?.repository as RepositorySettings) };
     return previewRepository as T;
   }
+  if (name === "repository_directory_get") return previewDirectory as T;
+  if (name === "repository_directory_set") {
+    const path = String(args?.path ?? "").trim();
+    previewDirectory = {
+      ...previewDirectory,
+      saved: path,
+      resolved: path ? `${path}\\Alas` : previewDirectory.resolved,
+      dataDir: path ? `${path}\\.alas` : previewDirectory.dataDir,
+      applied: false,
+    };
+    return previewDirectory as T;
+  }
+  if (name === "launcher_restart") return undefined as T;
   if (name === "launcher_context")
     return {
       locale: new URLSearchParams(location.search).get("lang") ?? "zh-CN",

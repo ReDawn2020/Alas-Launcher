@@ -5,6 +5,7 @@ import {
   Braces16Regular,
   Code16Regular,
   Color16Regular,
+  ChevronDown16Regular,
   Flash16Regular,
   Globe16Regular,
   Image16Regular,
@@ -103,7 +104,8 @@ export function SettingsDialog({
   repositoryHint,
   repositorySaveLabel,
   repositorySavedLabel,
-  repositoryDirGroupLabel,
+  setupGroupLabel,
+  defaultSetupOpen = false,
   repositoryDirLabel,
   repositoryDirHint,
   repositoryDirSaveLabel,
@@ -112,6 +114,10 @@ export function SettingsDialog({
   repositoryDirClearLabel,
   repositoryDirExistingLabel,
   repositoryDirNewLabel,
+  repositoryDirRestartLabel,
+  repositoryDirRestartingLabel,
+  repositoryDirPendingLabel,
+  repositoryDirEffectiveLabel,
   updateGroupLabel,
   updateCurrentLabel,
   updateLatestLabel,
@@ -156,7 +162,10 @@ export function SettingsDialog({
   repositoryHint: string;
   repositorySaveLabel: string;
   repositorySavedLabel: string;
-  repositoryDirGroupLabel: string;
+  /** 首次启动/未配置时的安装与仓库合并分组标题。 */
+  setupGroupLabel: string;
+  /** 首次启动自动展开安装与仓库分组，方便直接填写。 */
+  defaultSetupOpen?: boolean;
   repositoryDirLabel: string;
   repositoryDirHint: string;
   repositoryDirSaveLabel: string;
@@ -165,6 +174,10 @@ export function SettingsDialog({
   repositoryDirClearLabel: string;
   repositoryDirExistingLabel: string;
   repositoryDirNewLabel: string;
+  repositoryDirRestartLabel: string;
+  repositoryDirRestartingLabel: string;
+  repositoryDirPendingLabel: string;
+  repositoryDirEffectiveLabel: string;
   updateGroupLabel: string;
   updateCurrentLabel: string;
   updateLatestLabel: string;
@@ -210,6 +223,8 @@ export function SettingsDialog({
   const [repositoryDirectory, setRepositoryDirectory] = useState<RepositoryDirectory | null>(null);
   const [repositoryDirectoryDraft, setRepositoryDirectoryDraft] = useState("");
   const [repositoryDirectorySaved, setRepositoryDirectorySaved] = useState(false);
+  const [restarting, setRestarting] = useState(false);
+  const [setupOpen, setSetupOpen] = useState(defaultSetupOpen);
   const [updateInfo, setUpdateInfo] = useState<UpdateStatus | null>(null);
   const [updateBusy, setUpdateBusy] = useState(false);
   const [updateError, setUpdateError] = useState("");
@@ -228,7 +243,12 @@ export function SettingsDialog({
       .catch((error) => { if (!disposed) setError(String(error)); });
     void command<RepositoryDirectory>("repository_directory_get")
       .then((value) => {
-        if (!disposed && value) { setRepositoryDirectory(value); setRepositoryDirectoryDraft(value.saved); }
+        if (!disposed && value) {
+          setRepositoryDirectory(value);
+          setRepositoryDirectoryDraft(value.saved);
+          // 还没保存过安装目录时默认展开“安装目录与代码仓库”，选好后平时保持折叠。
+          if (!value.saved) setSetupOpen(true);
+        }
       })
       .catch((error) => { if (!disposed) setError(String(error)); });
     return () => {
@@ -315,15 +335,29 @@ export function SettingsDialog({
     savingRef.current = true;
     setSaving(true);
     setError("");
+    setRepositoryDirectorySaved(false);
     try {
       const picked = await command<string | null>("repository_directory_pick");
       if (picked) {
         setRepositoryDirectoryDraft(picked);
-        setRepositoryDirectorySaved(false);
+        // 选完立即保存：避免用户忘记点保存，导致启动器继续按 exe 同目录安装。
+        const saved = await command<RepositoryDirectory>("repository_directory_set", { path: picked });
+        setRepositoryDirectory(saved);
+        setRepositoryDirectoryDraft(saved.saved);
+        setRepositoryDirectorySaved(true);
       }
     } catch (error) { setError(String(error)); }
     finally { savingRef.current = false; setSaving(false); }
   };
+  const restartLauncher = async () => {
+    if (savingRef.current || restarting) return;
+    setError("");
+    setRestarting(true);
+    try { await command("launcher_restart"); }
+    catch (error) { setError(String(error)); setRestarting(false); }
+  };
+  const fillLabel = (template: string, params: Record<string, string>) =>
+    template.replace(/%\{(\w+)\}/g, (_, name: string) => params[name] ?? `%{${name}}`);
   const repositoryDirectoryChanged = repositoryDirectory !== null && repositoryDirectoryDraft.trim() !== repositoryDirectory.saved;
   const checkLauncherUpdate = async () => {
     if (updateBusy) return;
@@ -364,43 +398,89 @@ export function SettingsDialog({
             {error && <p role="alert" data-selectable>{error}</p>}
             {settings && (
               <div className={styles.settingsRows}>
-                <div className={styles.settingsGroupTitle}>{repositoryDirGroupLabel}</div>
-                <p className={styles.repositoryHint}>{repositoryDirHint}</p>
-                {repositoryDirectory?.warning && (
-                  <p className={styles.repositoryHint} role="alert">{repositoryDirectory.warning}</p>
-                )}
-                {repositoryDirectory?.detected && (
-                  <p className={styles.repositoryHint}>
-                    {repositoryDirectory.detected.hasGui || repositoryDirectory.detected.hasSettings || repositoryDirectory.detected.hasEnvironment
-                      ? repositoryDirExistingLabel
-                      : repositoryDirNewLabel}
-                  </p>
-                )}
-                {repositoryDirectory && <div className={styles.repositoryForm}>
-                  <label className={styles.repositoryField}>
-                    <span>{repositoryDirLabel}</span>
-                    <Input aria-label={repositoryDirLabel} value={repositoryDirectoryDraft} disabled={saving}
-                      placeholder={repositoryDirectory.resolved}
-                      onChange={(_event, data) => {
-                        setRepositoryDirectoryDraft(data.value);
-                        setRepositoryDirectorySaved(false);
-                      }} />
-                  </label>
-                  <div className={styles.repositoryActions}>
-                    <Button type="button" size="small" disabled={saving} onClick={() => void pickRepositoryDirectory()}>
-                      {repositoryDirPickLabel}
-                    </Button>
-                    <Button type="button" size="small" disabled={saving || !repositoryDirectoryDraft}
-                      onClick={() => { setRepositoryDirectoryDraft(""); setRepositoryDirectorySaved(false); }}>
-                      {repositoryDirClearLabel}
-                    </Button>
-                    {repositoryDirectorySaved && <span role="status">{repositoryDirSavedLabel}</span>}
-                    <Button type="button" size="small" disabled={saving || !repositoryDirectoryChanged}
-                      onClick={() => void saveRepositoryDirectory()}>
-                      {repositoryDirSaveLabel}
-                    </Button>
+                <div className={styles.settingsGroupTitle}>
+                  <button type="button"
+                    className={`${styles.setupToggle}${setupOpen ? ` ${styles.setupToggleOpen}` : ""}`}
+                    aria-expanded={setupOpen}
+                    onClick={() => setSetupOpen((open) => !open)}>
+                    <span>{setupGroupLabel}</span>
+                    <ChevronDown16Regular className={styles.setupToggleIcon} />
+                  </button>
+                </div>
+                {setupOpen && (
+                  <div className={styles.setupBody}>
+                    <p className={styles.repositoryHint}>{repositoryDirHint}</p>
+                    {repositoryDirectory?.warning && (
+                      <p className={styles.repositoryHint} role="alert">{repositoryDirectory.warning}</p>
+                    )}
+                    {repositoryDirectory?.detected && (
+                      <p className={styles.repositoryHint}>
+                        {repositoryDirectory.detected.hasGui || repositoryDirectory.detected.hasSettings || repositoryDirectory.detected.hasEnvironment
+                          ? repositoryDirExistingLabel
+                          : repositoryDirNewLabel}
+                      </p>
+                    )}
+                    {repositoryDirectory && <div className={styles.repositoryForm}>
+                      <label className={styles.repositoryField}>
+                        <span>{repositoryDirLabel}</span>
+                        <Input aria-label={repositoryDirLabel} value={repositoryDirectoryDraft} disabled={saving}
+                          placeholder={repositoryDirectory.resolved}
+                          onChange={(_event, data) => {
+                            setRepositoryDirectoryDraft(data.value);
+                            setRepositoryDirectorySaved(false);
+                          }} />
+                      </label>
+                      {repositoryDirectory.saved !== "" && (
+                        <p className={styles.repositoryHint}>
+                          {fillLabel(repositoryDirEffectiveLabel, { repository: repositoryDirectory.resolved, data: repositoryDirectory.dataDir })}
+                        </p>
+                      )}
+                      <div className={styles.repositoryActions}>
+                        <Button type="button" size="small" disabled={saving} onClick={() => void pickRepositoryDirectory()}>
+                          {repositoryDirPickLabel}
+                        </Button>
+                        <Button type="button" size="small" disabled={saving || !repositoryDirectoryDraft}
+                          onClick={() => { setRepositoryDirectoryDraft(""); setRepositoryDirectorySaved(false); }}>
+                          {repositoryDirClearLabel}
+                        </Button>
+                        {repositoryDirectorySaved && repositoryDirectory.applied && <span role="status">{repositoryDirSavedLabel}</span>}
+                        {repositoryDirectory.saved !== "" && !repositoryDirectory.applied && (
+                          <>
+                            <span role="status">{fillLabel(repositoryDirPendingLabel, { path: repositoryDirectory.saved })}</span>
+                            <Button type="button" size="small" disabled={saving || restarting} onClick={() => void restartLauncher()}>
+                              {restarting ? repositoryDirRestartingLabel : repositoryDirRestartLabel}
+                            </Button>
+                          </>
+                        )}
+                        <Button type="button" size="small" disabled={saving || !repositoryDirectoryChanged}
+                          onClick={() => void saveRepositoryDirectory()}>
+                          {repositoryDirSaveLabel}
+                        </Button>
+                      </div>
+                    </div>}
+                    <div className={styles.settingsGroupTitle}>{repositoryGroupLabel}</div>
+                    <p className={styles.repositoryHint}>{repositoryHint}</p>
+                    {repository && <form className={styles.repositoryForm} data-selectable
+                      onSubmit={(event) => { event.preventDefault(); void saveRepository(); }}>
+                      <label className={styles.repositoryField}>
+                        <span>{repositoryUrlLabel}</span>
+                        <Input aria-label={repositoryUrlLabel} value={repositoryDraft.url} disabled={saving}
+                          required onChange={(_event, data) => editRepository({ url: data.value })} />
+                      </label>
+                      <label className={styles.repositoryField}>
+                        <span>{repositoryBranchLabel}</span>
+                        <Input aria-label={repositoryBranchLabel} value={repositoryDraft.branch} disabled={saving}
+                          required onChange={(_event, data) => editRepository({ branch: data.value })} />
+                      </label>
+                      <div className={styles.repositoryActions}>
+                        {repositorySaved && <span role="status">{repositorySavedLabel}</span>}
+                        <Button type="submit" size="small" disabled={saving || !repositoryChanged || !repositoryDraft.url.trim() || !repositoryDraft.branch.trim()}>
+                          {repositorySaveLabel}
+                        </Button>
+                      </div>
+                    </form>}
                   </div>
-                </div>}
+                )}
                 <div className={styles.settingsGroupTitle}>{updateGroupLabel}</div>
                 <p className={styles.repositoryHint}>
                   {updateCurrentLabel}: {currentVersion}
@@ -520,27 +600,6 @@ export function SettingsDialog({
                     checked={settings.reducedMotion}
                     onChange={(_e, data) => void update({ reducedMotion: data.checked })} />
                 </SettingCard>
-                <div className={styles.settingsGroupTitle}>{repositoryGroupLabel}</div>
-                <p className={styles.repositoryHint}>{repositoryHint}</p>
-                {repository && <form className={styles.repositoryForm} data-selectable
-                  onSubmit={(event) => { event.preventDefault(); void saveRepository(); }}>
-                  <label className={styles.repositoryField}>
-                    <span>{repositoryUrlLabel}</span>
-                    <Input aria-label={repositoryUrlLabel} value={repositoryDraft.url} disabled={saving}
-                      required onChange={(_event, data) => editRepository({ url: data.value })} />
-                  </label>
-                  <label className={styles.repositoryField}>
-                    <span>{repositoryBranchLabel}</span>
-                    <Input aria-label={repositoryBranchLabel} value={repositoryDraft.branch} disabled={saving}
-                      required onChange={(_event, data) => editRepository({ branch: data.value })} />
-                  </label>
-                  <div className={styles.repositoryActions}>
-                    {repositorySaved && <span role="status">{repositorySavedLabel}</span>}
-                    <Button type="submit" size="small" disabled={saving || !repositoryChanged || !repositoryDraft.url.trim() || !repositoryDraft.branch.trim()}>
-                      {repositorySaveLabel}
-                    </Button>
-                  </div>
-                </form>}
                 <div className={styles.settingsGroupTitle}>{sourcesGroupLabel}</div>
                 {sourceGroups.map((group) => {
                   const selected = settings[group.field] ?? "auto";

@@ -50,6 +50,8 @@ const repository = (): RepositorySettings => ({ url: "https://example.com/my-ala
 const defaultCommand = async (name: string) => {
   if (name === "settings_get") return resolveSettings();
   if (name === "repository_get") return repository();
+  if (name === "repository_directory_get")
+    return { saved: "", resolved: "C:\\ALAS\\Alas", dataDir: "C:\\ALAS\\.alas", warning: null, applied: false, detected: null };
 };
 vi.mock("./bridge", async (importOriginal) => ({
   SETTINGS_CHANGED_EVENT: (await importOriginal<typeof import("./bridge")>()).SETTINGS_CHANGED_EVENT,
@@ -86,6 +88,10 @@ const mount = async () => {
 };
 const openSettings = async () => {
   fireEvent.click(screen.getByRole("button", { name: "Settings" }));
+  // 安装目录与代码仓库现在是可折叠分组；等待数据到位后展开再操作表单。
+  const toggle = await screen.findByRole("button", { name: "Install directory & repository" });
+  await act(async () => { await Promise.resolve(); });
+  if (toggle.getAttribute("aria-expanded") !== "true") fireEvent.click(toggle);
   await screen.findByRole("textbox", { name: "Repository URL" });
 };
 const send = (s: Partial<Snapshot>) => act(() => bridge.receive({ ...ready(), sequence: 2, ...s }));

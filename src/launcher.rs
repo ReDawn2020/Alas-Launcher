@@ -15,6 +15,7 @@ use crate::{
 // window_util 仅在 Windows 控制台探测中使用；拆出按平台导入避免 Linux 告警。
 #[cfg(windows)]
 use crate::window_util;
+use crate::window_util::CreateNoWindow;
 use anyhow::{bail, Result};
 use rust_i18n::t;
 use serde::Serialize;
@@ -774,6 +775,29 @@ impl Launcher {
         });
         Ok(())
     }
+
+    /// 重启启动器：先起一个后台助手进程等待本进程退出，再启动新实例，
+    /// 让“保存安装目录”等必须重启才生效的设置立即落地。
+    pub(crate) fn restart(self: &Arc<Self>) -> Result<()> {
+        {
+            let model = self.lock_model();
+            if model.committing || model.active || model.exiting || model.view.backend_running {
+                bail!(t!("launcher.busy"));
+            }
+        }
+        let exe = std::env::current_exe()?;
+        let mut command = std::process::Command::new(&exe);
+        command.arg(crate::restart::HELPER_FLAG)
+            .arg(std::process::id().to_string())
+            .arg(&exe)
+            .create_no_window();
+        command.spawn().map_err(|error| anyhow::anyhow!("无法启动重启助手：{error}"))?;
+        info!("Restarting launcher to apply the install directory");
+        self.allow_exit.store(true, Ordering::SeqCst);
+        self.changed.notify_all();
+        self.app.exit(0);
+        Ok(())
+    }
 }
 
 pub(crate) fn ensure_not_cancelled(cancel: &AtomicBool) -> Result<()> {
@@ -965,21 +989,37 @@ struct RepositoryDirectory {
     data_dir: String,
     /// 目标 Alas 目录不完整时的提示；正常为 null。
     warning: Option<String>,
+    /// 保存的安装目录是否已在本进程生效；false 表示需要重启启动器。
+    applied: bool,
     /// 该目录里已有的文件/记录，用于确认“直接继承、不重复下载”。
     detected: Option<crate::repository::DirectoryState>,
 }
 
 fn repository_directory_snapshot() -> RepositoryDirectory {
     let resolved = crate::setup::azurpilot_repo_dir();
-    let saved = crate::repository::saved_portable_root();
-    let base = saved.clone().unwrap_or_else(|| {
-        resolved.parent().map(std::path::Path::to_owned).unwrap_or_else(|| resolved.clone())
+    let stored = crate::repository::stored_portable_root();
+    let base = stored.clone().filter(|path| path.is_dir())
+        .or_else(|| resolved.parent().map(std::path::Path::to_owned))
+        .unwrap_or_else(|| resolved.clone());
+    let applied = stored.as_ref().is_some_and(|root| {
+        root.is_dir() && crate::setup::same_path(&resolved, &root.join("Alas"))
     });
+    let mut warning = match &stored {
+        Some(root) if !root.is_dir() => Some(format!(
+            "安装目录 {} 当前不可用（可能被移动，或所在磁盘未连接）。启动器不会改在 exe 同目录安装。",
+            root.display()
+        )),
+        _ => crate::setup::repository_warning(&resolved),
+    };
+    if warning.is_none() && stored.is_some() && !applied {
+        warning = Some("安装目录已更改；重启启动器后生效。".to_owned());
+    }
     RepositoryDirectory {
-        saved: saved.map(|path| path.to_string_lossy().into_owned()).unwrap_or_default(),
-        warning: crate::setup::repository_warning(&resolved),
+        saved: stored.map(|path| path.to_string_lossy().into_owned()).unwrap_or_default(),
         resolved: resolved.to_string_lossy().into_owned(),
         data_dir: crate::repository::data_dir().to_string_lossy().into_owned(),
+        warning,
+        applied,
         detected: base.is_dir().then(|| crate::repository::inspect_directory(&base)),
     }
 }
@@ -1009,7 +1049,9 @@ fn repository_directory_set(
         let mut snapshot = repository_directory_snapshot();
         // 保存后尚未重启：resolved/dataDir 仍是旧位置，只提示新目录里的 Alas 是否完整。
         if let Some(root) = saved.as_ref() {
-            snapshot.warning = crate::setup::repository_warning(&root.join("Alas"));
+            if let Some(message) = crate::setup::repository_warning(&root.join("Alas")) {
+                snapshot.warning = Some(message);
+            }
         }
         snapshot
     })
@@ -1018,7 +1060,15 @@ fn repository_directory_set(
     result
 }
 
-/// 打开系统目录选择框；返回选中的绝对路径（不立即保存，由设置页确认后调用 set）。
+/// 保存安装目录等“重启后生效”的设置后立即重启启动器。
+/// 重启由同一 exe 的辅助模式在后台等待本进程退出，避免被单实例插件当成第二次启动。
+#[tauri::command]
+fn launcher_restart(window: WebviewWindow, controller: State<'_, Arc<Launcher>>) -> Result<(), String> {
+    authorize(&window, true)?;
+    controller.restart().map_err(|error| format!("{error:#}"))
+}
+
+/// 打开系统目录选择框；返回选中的绝对路径，由设置页立即保存（自动保存，避免忘记点保存）。
 #[tauri::command]
 async fn repository_directory_pick(
     app: tauri::AppHandle,
@@ -1111,6 +1161,8 @@ fn launcher_back(
 }
 
 pub(crate) fn run() -> Result<()> {
+    // 重启助手模式：只等待旧进程退出并启动新实例，不初始化 UI。
+    if let Some(code) = crate::restart::run_if_requested()? { std::process::exit(code); }
     #[cfg(windows)]
     {
         unsafe {
@@ -1153,6 +1205,7 @@ pub(crate) fn run() -> Result<()> {
         .invoke_handler(tauri::generate_handler![
             launcher_context, launcher_snapshot, launcher_start, launcher_deploy, launcher_stop, launcher_repair,
             repository_get, repository_set, repository_directory_get, repository_directory_set, repository_directory_pick,
+            launcher_restart,
             launcher_update_check, launcher_update_apply, launcher_open_webui, launcher_show_home,
             launcher_cancel_and_exit, launcher_cancel, launcher_back,
             crate::save_as, crate::download_today_gui_log, crate::download_today_launcher_log, crate::retry_backend_connection,

@@ -43,6 +43,8 @@ mod task_process;
 /// Windows 托盘右键自绘弹窗菜单（原生 HMENU 不可定制样式）。
 mod tray_menu;
 mod repository;
+/// 重启助手：设置页保存安装目录后，由同一 exe 等旧进程退出再启动新实例。
+mod restart;
 mod windows;
 use windows::*;
 mod components;

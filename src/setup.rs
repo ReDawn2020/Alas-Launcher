@@ -21,7 +21,8 @@ pub fn azurpilot_repo_dir() -> PathBuf {
         let cwd = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
         if let Some(path) = explicit { return if path.is_absolute() { path } else { cwd.join(path) }; }
         // 设置页选过安装目录时，它就是权威目标（`<安装目录>\Alas`），不再猜别的目录。
-        if let Some(root) = crate::repository::saved_portable_root() { return root.join("Alas"); }
+        // 即使该目录当前不可用也继续使用：启动流程会给出明确提示，绝不回退到 exe 同目录。
+        if let Some(root) = crate::repository::stored_portable_root() { return root.join("Alas"); }
         let exe = env::current_exe().ok().and_then(|path| path.parent().map(Path::to_owned)).unwrap_or_else(|| cwd.clone());
         // 没有安装目录时优先使用已经存在 `gui.py` 的完整目录（exe 所在目录、相邻的
         // `Alas` 等）；都没有时才退回老启动器方案：用 exe 相邻的 `Alas` 作为默认仓库
@@ -46,7 +47,7 @@ fn repo_dependencies_ready(root: &Path) -> bool {    let uv = root.join("pyproje
 }
 
 /// 路径比较：容忍 Windows 的 `\\?\` 前缀与大小写差异。
-fn same_path(left: &Path, right: &Path) -> bool {
+pub(crate) fn same_path(left: &Path, right: &Path) -> bool {
     #[cfg(windows)]
     let normalize = |path: &Path| path.to_string_lossy().trim_start_matches(r"\\?\").replace('/', "\\").to_lowercase();
     #[cfg(not(windows))]
@@ -67,7 +68,7 @@ fn repo_incomplete_reason(root: &Path) -> Option<&'static str> {
 /// 设置页/启动错误用：目录不完整时返回可直接展示的中文提示。
 pub(crate) fn repository_warning(root: &Path) -> Option<String> {
     repo_incomplete_reason(root).map(|reason| format!(
-        "目录 {} 不是完整的 Alas：{}。请选择完整目录，或清空「启动目录」让启动器按默认仓库克隆。",
+        "目录 {} 不是完整的 Alas：{}。请选择完整目录，或清空「安装目录」让启动器按默认仓库克隆。",
         root.display(),
         reason
     ))
@@ -354,7 +355,13 @@ fn build_frontend(python: &Path, sources: &Preferences, cancel: Arc<AtomicBool>,
 pub fn setup_azurpilot_repo(mut progress: impl FnMut(SplashUpdate), cancel: Arc<AtomicBool>, skip: bool, settings: &Settings) -> Result<()> {
     let root = azurpilot_repo_dir();
     // 安装目录在本次进程中改过（还没重启）：提示重启，避免装到旧位置。
-    if let Some(base) = crate::repository::saved_portable_root() {
+    if let Some(base) = crate::repository::stored_portable_root() {
+        if !base.is_dir() {
+            bail!(
+                "安装目录 {} 当前不可用（可能被移动，或所在磁盘/网络位置未连接）。请重新选择安装目录后再启动。",
+                base.display()
+            );
+        }
         if !same_path(&base.join("Alas"), &root) {
             bail!("安装目录已更改，请重启启动器后再启动。");
         }
@@ -372,11 +379,11 @@ pub fn setup_azurpilot_repo(mut progress: impl FnMut(SplashUpdate), cancel: Arc<
         progress(SplashUpdate::loading(rust_i18n::t!("setup.code_update"), outcome.detail(), 25));
     }
     if !root.join("gui.py").is_file() {
-        bail!("未找到 Alas 的 gui.py。请在设置 →「启动目录」里选择完整目录、填写仓库地址，或清空启动目录后让启动器按默认仓库克隆。");
+        bail!("未找到 Alas 的 gui.py。请在设置 →「安装目录」里选择完整目录、填写仓库地址，或清空安装目录后让启动器按默认仓库克隆。");
     }
     if let Some(reason) = repo_incomplete_reason(&root) {
         bail!(
-            "目录 {} 看起来不是完整的 Alas：{}。请在设置 →「启动目录」里选择完整目录，或清空后重启让启动器按默认仓库克隆。",
+            "目录 {} 看起来不是完整的 Alas：{}。请在设置 →「安装目录」里选择完整目录，或清空后重启让启动器按默认仓库克隆。",
             root.display(),
             reason
         );

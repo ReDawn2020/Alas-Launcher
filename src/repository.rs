@@ -7,7 +7,7 @@ use crate::{launcher::ensure_not_cancelled, task_process::TaskChild, window_util
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{fs, io::Read, path::{Path, PathBuf}, process::{Command, ExitStatus, Stdio},
-    sync::{atomic::AtomicBool, mpsc}, thread, time::{Duration, Instant}};
+    sync::{atomic::AtomicBool, mpsc, Mutex}, thread, time::{Duration, Instant}};
 use tracing::{info, warn};
 
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -64,7 +64,7 @@ impl UpdateOutcome {
     }
 }
 
-/// 数据目录在进程内只解析一次：设置页切换「启动目录」后必须重启才生效，
+/// 数据目录在进程内只解析一次：设置页切换「安装目录」后必须重启才生效，
 /// 避免同一个进程里一半模块用旧路径、一半用新路径。
 static DATA_DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
 
@@ -74,14 +74,25 @@ fn resolve_data_dir() -> PathBuf {
     // 优先级：显式环境变量 > 设置页安装目录下的 `.alas` > 已有便携安装的 exe/.alas >
     // 系统数据目录。首次运行、还没选安装目录时不在 exe 旁创建 `.alas`。
     if let Some(path) = std::env::var_os("ALAS_LAUNCHER_DATA_DIR") { return PathBuf::from(path); }
-    if let Some(root) = saved_portable_root() { return root.join(".alas"); }
+    if let Some(root) = stored_portable_root() {
+        if root.is_dir() { return root.join(".alas"); }
+        // 已选过安装目录但当前不可用（磁盘未连接、目录被移动等）：回退到系统数据目录，
+        // 绝不回退到 exe 旁，避免用户明确配置后又在 exe 同目录产生 `.alas`。
+        warn!("Configured install directory is unavailable, using the system data directory: {}", root.display());
+        return system_data_dir();
+    }
     let exe = std::env::current_exe().ok().and_then(|p| p.parent().map(Path::to_owned));
     if let Some(dir) = &exe {
         let legacy = dir.join(".alas");
         if legacy.is_dir() { return legacy; }
     }
+    system_data_dir()
+}
+
+/// 系统级数据目录：不随 exe 位置变化，也不是用户选择的安装目录。
+fn system_data_dir() -> PathBuf {
     dirs::data_local_dir().map(|p| p.join("AlasLauncher"))
-        .or_else(|| exe.map(|dir| dir.join(".alas")))
+        .or_else(|| std::env::current_exe().ok().and_then(|p| p.parent().map(|dir| dir.join(".alas"))))
         .unwrap_or_else(|| std::env::temp_dir().join("AlasLauncher"))
 }
 
@@ -118,9 +129,19 @@ fn default_repository() -> Repository {
     Repository { url, branch }
 }
 
-/// 设置页“启动目录”保存的便携根目录：其下同时放 `.alas`（运行数据/环境/设置）
-/// 和 `Alas`（源码仓库）。文件写在 exe 旁，因为数据目录本身依赖这个设置。
-fn portable_root_file() -> PathBuf {
+/// 设置页“安装目录”保存的便携根目录：其下同时放 `.alas`（运行数据/环境/设置）
+/// 和 `Alas`（源码仓库）。
+///
+/// 持久化不再在 exe 旁留下 `portable-root.txt`：Windows 写当前用户注册表
+/// （`HKCU\Software\ReDawn\ALASLauncher` 的 `InstallRoot`），其它平台写用户
+/// 配置目录。旧的 `portable-root.txt` 会在首次读取时自动迁移到新位置并删除。
+#[cfg(windows)]
+const ROOT_KEY_PATH: &str = r"Software\ReDawn\ALASLauncher";
+#[cfg(windows)]
+const ROOT_VALUE_NAME: &str = "InstallRoot";
+
+/// 旧版写在 exe 旁的配置文件；现在只用于一次性迁移，不再写入。
+fn legacy_portable_root_file() -> PathBuf {
     std::env::current_exe().ok().and_then(|path| path.parent().map(|dir| dir.join("portable-root.txt")))
         .unwrap_or_else(|| PathBuf::from("portable-root.txt"))
 }
@@ -131,6 +152,8 @@ fn read_portable_root(file: &Path) -> Option<PathBuf> {
     (path.is_absolute() && path.is_dir()).then_some(path)
 }
 
+/// 把任意文件路径写成安装目录（旧格式）；仅测试与迁移复用。
+#[cfg(test)]
 fn write_portable_root(file: &Path, path: Option<&Path>) -> Result<Option<PathBuf>> {
     match path {
         None => {
@@ -140,29 +163,126 @@ fn write_portable_root(file: &Path, path: Option<&Path>) -> Result<Option<PathBu
             Ok(None)
         }
         Some(path) => {
-            if !path.is_absolute() { bail!("请选择本机绝对目录"); }
-            fs::create_dir_all(path)?;
-            fs::create_dir_all(path.join(".alas"))?;
-            let canonical = path.canonicalize()?;
-            let text = canonical.to_string_lossy().trim_start_matches(r"\\?\").to_owned();
+            let target = prepare_root(path)?;
             let parent = crate::fs_util::ensure_parent_dir(file)?;
             let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
             use std::io::Write;
-            temporary.write_all(text.as_bytes())?;
+            temporary.write_all(target.to_string_lossy().as_bytes())?;
             temporary.as_file().sync_all()?;
             temporary.persist(file).map_err(|error| error.error)?;
-            Ok(Some(PathBuf::from(text)))
+            Ok(Some(target))
         }
     }
 }
 
-pub(crate) fn saved_portable_root() -> Option<PathBuf> { read_portable_root(&portable_root_file()) }
+/// 校验并准备安装目录：必须是绝对路径，创建目录与其中的 `.alas`，返回规范化路径。
+fn prepare_root(path: &Path) -> Result<PathBuf> {
+    if !path.is_absolute() { bail!("请选择本机绝对目录"); }
+    fs::create_dir_all(path)?;
+    fs::create_dir_all(path.join(".alas"))?;
+    let canonical = path.canonicalize()?;
+    Ok(PathBuf::from(canonical.to_string_lossy().trim_start_matches(r"\\?\").to_owned()))
+}
 
-/// 保存或清除“启动目录”。传空路径表示清除，回到 exe 旁的 `.alas` / `Alas`。
+fn read_persisted_root() -> Option<PathBuf> {
+    #[cfg(windows)]
+    let text = windows_registry::CURRENT_USER
+        .open(ROOT_KEY_PATH)
+        .ok()
+        .and_then(|key| key.get_string(ROOT_VALUE_NAME).ok())?;
+    #[cfg(not(windows))]
+    let text = fs::read_to_string(config_root_file()).ok()?;
+    let path = PathBuf::from(text.trim());
+    path.is_absolute().then_some(path)
+}
+
+fn write_persisted_root(path: Option<&Path>) -> Result<()> {
+    #[cfg(windows)]
+    {
+        let key = windows_registry::CURRENT_USER.create(ROOT_KEY_PATH)
+            .map_err(|error| anyhow!("无法写入安装目录设置：{error:?}"))?;
+        match path {
+            Some(path) => key.set_string(ROOT_VALUE_NAME, &path.to_string_lossy())
+                .map_err(|error| anyhow!("无法写入安装目录设置：{error:?}")),
+            // 值不存在时 remove_value 会报错，这里的目标状态已经达成，忽略即可。
+            None => { let _ = key.remove_value(ROOT_VALUE_NAME); Ok(()) }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let file = config_root_file();
+        match path {
+            Some(path) => {
+                if let Some(parent) = file.parent() { fs::create_dir_all(parent)?; }
+                fs::write(&file, path.to_string_lossy().as_bytes())?;
+                Ok(())
+            }
+            None => {
+                if let Err(error) = fs::remove_file(&file) {
+                    if error.kind() != std::io::ErrorKind::NotFound { return Err(error.into()); }
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+/// 非 Windows 平台的安装目录设置文件：位于用户配置目录，不在 exe 旁。
+#[cfg(not(windows))]
+fn config_root_file() -> PathBuf {
+    dirs::config_dir()
+        .unwrap_or_else(|| std::env::temp_dir())
+        .join("alaslauncher")
+        .join("install-root")
+}
+
+/// 进程内缓存；保存后立即刷新，下一次启动才真正切换数据目录/仓库位置。
+static STORED_ROOT: Mutex<Option<Option<PathBuf>>> = Mutex::new(None);
+
+fn load_stored_root() -> Option<PathBuf> {
+    if let Some(root) = read_persisted_root() { return Some(root); }
+    // 迁移旧版 exe 旁 `portable-root.txt`：写入新位置成功后删除旧文件。
+    let legacy_file = legacy_portable_root_file();
+    let legacy = read_portable_root(&legacy_file)?;
+    if write_persisted_root(Some(&legacy)).is_ok() {
+        match fs::remove_file(&legacy_file) {
+            Ok(()) => info!("Migrated legacy portable-root.txt to the launcher settings store"),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => warn!("Failed to remove legacy portable-root.txt: {error}"),
+        }
+    }
+    Some(legacy)
+}
+
+/// 已保存的安装目录，不要求当前可用（可能被移动或所在磁盘未连接）。
+pub(crate) fn stored_portable_root() -> Option<PathBuf> {
+    let mut cache = STORED_ROOT.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if cache.is_none() { *cache = Some(load_stored_root()); }
+    cache.clone().unwrap_or(None)
+}
+
+/// 已保存且当前可用的安装目录。
+pub(crate) fn saved_portable_root() -> Option<PathBuf> { stored_portable_root().filter(|path| path.is_dir()) }
+
+/// 保存或清除“安装目录”。传空路径表示清除，回到自动发现。
 /// 切换目录时把当前设置库与仓库选择复制到新 `.alas`，避免设置丢失。
 pub(crate) fn save_portable_root(path: Option<&Path>) -> Result<Option<PathBuf>> {
     let current = data_dir();
-    let saved = write_portable_root(&portable_root_file(), path)?;
+    let saved = match path {
+        None => {
+            write_persisted_root(None)?;
+            let _ = fs::remove_file(legacy_portable_root_file());
+            None
+        }
+        Some(path) => {
+            let target = prepare_root(path)?;
+            write_persisted_root(Some(&target))?;
+            // 设置已经写入新位置，旧版文件不再需要。
+            let _ = fs::remove_file(legacy_portable_root_file());
+            Some(target)
+        }
+    };
+    *STORED_ROOT.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(saved.clone());
     if let Some(root) = &saved {
         let target = root.join(".alas");
         if current != target && target.is_dir() {
@@ -627,6 +747,15 @@ mod tests {
         assert_eq!(read_portable_root(&file).unwrap(), saved);
         write_portable_root(&file, None).unwrap();
         assert!(read_portable_root(&file).is_none());
+    }
+    #[test]
+    fn install_root_is_prepared_with_a_private_data_directory() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("install");
+        assert!(prepare_root(Path::new("relative")).is_err());
+        let prepared = prepare_root(&root).unwrap();
+        assert!(prepared.is_absolute());
+        assert!(root.join(".alas").is_dir());
     }
     #[test]
     fn deploy_config_selection_matches_the_upstream_updater() {

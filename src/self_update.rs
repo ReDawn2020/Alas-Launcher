@@ -9,6 +9,7 @@
 //!   然后退出当前进程；下次启动清理 `.old`。
 
 use anyhow::{anyhow, bail, Context, Result};
+use crate::window_util::CreateNoWindow;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::{
@@ -203,8 +204,13 @@ fn apply_update(new_exe: &Path, allow_exit: &Arc<AtomicBool>, app: &tauri::AppHa
         use std::os::unix::fs::PermissionsExt;
         let _ = fs::set_permissions(&exe, fs::Permissions::from_mode(0o755));
     }
+    // 由同一 exe 的重启助手等待本进程退出后再启动新实例；直接 spawn 会被
+    // 单实例插件当成第二次启动，转发参数后立即退出，导致更新后没有窗口。
     let mut command = std::process::Command::new(&exe);
-    command.args(std::env::args_os().skip(1));
+    command.arg(crate::restart::HELPER_FLAG)
+        .arg(std::process::id().to_string())
+        .arg(&exe)
+        .create_no_window();
     if let Ok(directory) = std::env::current_dir() { command.current_dir(directory); }
     if let Err(error) = command.spawn() {
         let _ = fs::remove_file(&exe);

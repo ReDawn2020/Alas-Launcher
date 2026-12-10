@@ -104,6 +104,8 @@ export interface RepositoryDirectory {
   resolved: string;
   dataDir: string;
   warning: string | null;
+  /** 保存的安装目录是否已在本次进程生效；false 表示需要重启启动器。 */
+  applied: boolean;
   detected: DirectoryState | null;
 }
 
