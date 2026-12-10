@@ -300,7 +300,10 @@ export function App({ defaultAccentColor = "#4cc2ff" }: { defaultAccentColor?: s
             <span className={styles.wordmark}>
               ALAS<span>++</span>
             </span>
-            <span className={styles.brandVersion}>{context.version}</span>
+            {/* 品牌副标题固定在标题栏，版本号移入悬浮提示，避免两处同名信息混淆。 */}
+            <span className={styles.brandVersion} title={context.version}>
+              ReDawnUI
+            </span>
           </div>
           <div className={styles.windowControls}>
             <Button
