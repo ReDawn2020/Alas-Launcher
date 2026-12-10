@@ -1,4 +1,6 @@
-//! 可编辑的源码地址与分支。设置独立于 .git/config，更新只允许快进。
+//! 可编辑的源码地址与分支。设置独立于 .git/config。
+//! 更新沿用上游 `deploy.git` 的语义：fetch 后把仓库跟踪的文件强制对齐到所选
+//! 分支（等价 `git reset --hard`），只覆盖仓库跟踪的文件，绝不清理未跟踪文件。
 //! 原始远端只在内存中供 Git 使用；界面、日志和错误不包含 URL 凭据。
 use anyhow::{anyhow, bail, Result};
 use crate::{launcher::ensure_not_cancelled, task_process::TaskChild, window_util::CreateNoWindow};
@@ -6,22 +8,19 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{fs, io::Read, path::{Path, PathBuf}, process::{Command, ExitStatus, Stdio},
     sync::{atomic::AtomicBool, mpsc}, thread, time::{Duration, Instant}};
-use tracing::info;
+use tracing::{info, warn};
 
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub(crate) struct Repository { pub url: String, pub branch: String }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum UpdateOutcome { Updated, Current, SkippedDirty, SkippedDetached, SkippedDiverged, SkippedNoRepository }
+pub(crate) enum UpdateOutcome { Updated, Current, SkippedNoRepository }
 
 impl UpdateOutcome {
     pub(crate) fn detail(self) -> &'static str {
         match self {
-            Self::Updated => "脚本代码已安全快进到所选分支",
+            Self::Updated => "已把仓库跟踪的代码对齐到所选分支，未跟踪文件保持不变",
             Self::Current => "当前代码已是所选分支的最新版本",
-            Self::SkippedDirty => "检测到本地未提交或未跟踪的改动，已跳过代码更新并保留现有文件",
-            Self::SkippedDetached => "当前仓库处于游离提交状态，已跳过代码更新",
-            Self::SkippedDiverged => "本地与所选分支存在分叉，已跳过更新；不会重置或覆盖本地提交",
             Self::SkippedNoRepository => "当前目录没有可更新的 Git 仓库，继续使用本地文件",
         }
     }
@@ -98,6 +97,9 @@ fn set_at(root: &Path, value: Repository) -> Result<Repository> {
     // 保留完整 URL（含私有库的 HTTP 凭据），仅剔除查询参数与片段；
     // 凭据落盘后不回显到界面，也不进入日志。Git 操作经 get_raw 读取完整地址。
     let stored = Repository { url: strip_query_fragment(value.url.trim()), branch: value.branch.trim().to_owned() };
+    // 同步写入 Alas 自己的 deploy.yaml，避免用户在启动器与 WebUI 两处重复填写。
+    // 写失败时不保存启动器设置，防止两处配置分叉。
+    sync_deploy_yaml(root, &stored)?;
     let path = settings_path(root);
     let parent = crate::fs_util::ensure_parent_dir(&path)?;
     let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
@@ -178,16 +180,123 @@ pub(crate) fn sanitize_url(value: &str) -> String {
 
 pub(crate) fn update(root: &Path, cancel: &AtomicBool, proxy: Option<&str>) -> Result<UpdateOutcome> {
     let git = crate::components::available_tool(root, "git").ok_or_else(|| anyhow!("尚未准备 Git"))?;
-    let configured = if settings_path(root).is_file() { Some(get_raw_at(root)?) } else { None };
-    let raw_origin = origin(root, &git, cancel);
+    let saved = settings_path(root).is_file();
+    let configured = if saved { Some(get_raw_at(root)?) } else { None };
     let selected = match configured {
         // json 里保存的是完整地址（含 HTTP 凭据，见 set_at/get_raw_at），
         // 直接使用；不要用 .git/config 的 origin 覆盖，否则会把私有库的
         // 用户名密码（git 写入 origin 时已剥离）丢失，导致认证失败。
         Some(selection) => selection,
-        None => Repository { url: raw_origin.unwrap_or_default(), branch: current_branch(root, &git, cancel).unwrap_or_default() },
+        // 与上游 deploy.git 一致：还没在启动器里保存过仓库设置时，沿用 Alas
+        // 自己的 config/deploy.yaml 里 Git.Repository / Git.Branch，这也是老启动器
+        // 唯一读取的更新配置；都没有时才退回 origin 与当前分支。
+        None => deploy_selection(root).unwrap_or_else(|| Repository {
+            url: origin(root, &git, cancel).unwrap_or_default(),
+            branch: current_branch(root, &git, cancel).unwrap_or_default(),
+        }),
     };
-    update_at(root, &git, &selected, cancel, proxy)
+    let outcome = update_at(root, &git, &selected, cancel, proxy)?;
+    // 启动器保存的设置是权威来源；对齐代码后再校准 Alas 的 deploy.yaml，
+    // 让 WebUI 与仓库自带脚本看到同一组地址与分支，用户不必两处填写。
+    if saved {
+        if let Err(error) = sync_deploy_yaml(root, &selected) {
+            warn!("Failed to sync config/deploy.yaml: {error}");
+        }
+    }
+    Ok(outcome)
+}
+
+/// 读取 Alas `config/deploy.yaml` 中的 Git.Repository / Git.Branch。
+/// 与 `deploy.git` 使用同一份配置，不打印地址中的凭据。
+fn deploy_selection(root: &Path) -> Option<Repository> {
+    let value: serde_json::Value = serde_yaml::from_str(
+        &fs::read_to_string(root.join("config/deploy.yaml")).ok()?).ok()?;
+    let git = value.get("Deploy")?.get("Git")?;
+    let url = git.get("Repository")?.as_str()?.trim();
+    let branch = git.get("Branch")?.as_str()?.trim();
+    (!url.is_empty() && !branch.is_empty()).then(|| Repository { url: url.to_owned(), branch: branch.to_owned() })
+}
+
+/// 把启动器里填写的仓库地址/分支同步写入 Alas 自己的 `config/deploy.yaml`
+/// （`Deploy.Git.Repository` / `Deploy.Git.Branch`），用户不必在启动器和 WebUI
+/// 两处重复填写。文件不存在（仓库还没部署）时什么都不做；只改这两行，其余配置、
+/// 注释与缩进原样保留。返回是否写入了文件。
+fn sync_deploy_yaml(root: &Path, value: &Repository) -> Result<bool> {
+    let path = root.join("config/deploy.yaml");
+    let content = match fs::read_to_string(&path) {
+        Ok(content) => content,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error.into()),
+    };
+    let updated = apply_deploy_git_lines(&content, value);
+    if updated == content { return Ok(true); }
+    let directory = path.parent().ok_or_else(|| anyhow!("部署配置路径无效"))?;
+    let mut temporary = tempfile::NamedTempFile::new_in(directory)?;
+    use std::io::Write;
+    temporary.write_all(updated.as_bytes())?;
+    temporary.as_file().sync_all()?;
+    temporary.persist(&path).map_err(|error| error.error)?;
+    info!("Synced repository selection into config/deploy.yaml");
+    Ok(true)
+}
+
+/// 逐行替换 `Deploy.Git` 下的 `Repository` 与 `Branch`，保留注释、缩进与其它配置。
+/// 缺少 `Deploy:` / `Git:` 结构时不做猜测，原样返回。
+fn apply_deploy_git_lines(content: &str, value: &Repository) -> String {
+    let mut lines: Vec<String> = content.lines().map(str::to_owned).collect();
+    let Some((deploy_index, deploy_indent)) = lines.iter().enumerate()
+        .find(|(_, line)| line.trim_end() == "Deploy:")
+        .map(|(index, line)| (index, indent_of(line))) else { return content.to_owned(); };
+    let mut git = None;
+    for index in deploy_index + 1..lines.len() {
+        let line = &lines[index];
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') { continue; }
+        if indent_of(line) <= deploy_indent { break; }
+        if trimmed == "Git:" { git = Some((index, indent_of(line))); break; }
+    }
+    let Some((git_index, git_indent)) = git else { return content.to_owned(); };
+    let mut end = git_index + 1;
+    while end < lines.len() {
+        let line = &lines[end];
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') { end += 1; continue; }
+        if indent_of(line) <= git_indent { break; }
+        end += 1;
+    }
+    let mut replaced_repository = false;
+    let mut replaced_branch = false;
+    for index in git_index + 1..end {
+        let trimmed = lines[index].trim_start();
+        if trimmed.starts_with("Repository:") && !replaced_repository {
+            let indent = " ".repeat(indent_of(&lines[index]));
+            lines[index] = format!("{indent}Repository: {}", yaml_scalar(&value.url));
+            replaced_repository = true;
+        } else if trimmed.starts_with("Branch:") && !replaced_branch {
+            let indent = " ".repeat(indent_of(&lines[index]));
+            lines[index] = format!("{indent}Branch: {}", yaml_scalar(&value.branch));
+            replaced_branch = true;
+        }
+    }
+    let key_indent = " ".repeat(git_indent + 2);
+    let mut inserted = Vec::new();
+    if !replaced_repository { inserted.push(format!("{key_indent}Repository: {}", yaml_scalar(&value.url))); }
+    if !replaced_branch { inserted.push(format!("{key_indent}Branch: {}", yaml_scalar(&value.branch))); }
+    for (offset, line) in inserted.into_iter().enumerate() { lines.insert(end + offset, line); }
+    // 保留原文件的换行风格，避免一次同步把整份配置的换行全改掉。
+    let newline = if content.contains("\r\n") { "\r\n" } else { "\n" };
+    let mut updated = lines.join(newline);
+    if content.ends_with('\n') { updated.push_str(newline); }
+    updated
+}
+
+fn indent_of(line: &str) -> usize { line.len() - line.trim_start().len() }
+
+/// 只在必要时给 YAML 标量加单引号，尽量保持与部署模板一致的写法。
+fn yaml_scalar(value: &str) -> String {
+    let plain = value.chars().next().is_some_and(|first| first.is_ascii_alphanumeric())
+        && value.chars().all(|character| character.is_ascii_alphanumeric() || "/._:@+=-%~,()".contains(character));
+    if plain { value.to_owned() } else { format!("'{}'", value.replace('\'', "''")) }
 }
 
 fn update_at(root: &Path, git: &Path, selected: &Repository, cancel: &AtomicBool, proxy: Option<&str>) -> Result<UpdateOutcome> {
@@ -202,39 +311,36 @@ fn update_at(root: &Path, git: &Path, selected: &Repository, cancel: &AtomicBool
         if !result.success() { bail!("克隆所选仓库失败，请检查地址、分支及 Git 登录状态"); }
         return Ok(UpdateOutcome::Updated);
     }
-    let status = run_git(git, root, &["status", "--porcelain=v1", "--untracked-files=all"], cancel, proxy)?;
-    if !status.success() { bail!("无法确认仓库工作区状态，未执行更新"); }
-    if !status.stdout.is_empty() { info!("Skipped repository update because local changes exist"); return Ok(UpdateOutcome::SkippedDirty); }
-    let Some(current) = current_branch(root, git, cancel) else { return Ok(UpdateOutcome::SkippedDetached); };
     if selected.url.is_empty() || selected.branch.is_empty() { return Ok(UpdateOutcome::SkippedNoRepository); }
     validate_url(&selected.url)?; validate_branch(&selected.branch)?;
     let initial = checked_git(git, root, &["rev-parse", "HEAD"], cancel, proxy, "无法读取当前提交")?.text();
+    // 与上游 deploy.git 一致：更新前清掉上次异常中断残留的 Git 锁文件。
+    remove_stale_locks(root, &selected.branch);
     let fetched = run_git(git, root, &["-c", "fetch.recurseSubmodules=false", "fetch", "--no-tags", "--no-recurse-submodules", "--", &selected.url, &selected.branch], cancel, proxy)?;
     if !fetched.success() { bail!("获取所选仓库分支失败，现有文件未改动；请检查网络、分支及 Git 登录状态"); }
-    // 更新前再次检查，避免 fetch 期间由编辑器/用户产生的改动被分支切换碰触。
-    let status = checked_git(git, root, &["status", "--porcelain=v1", "--untracked-files=all"], cancel, proxy, "无法再次确认工作区状态")?;
-    let now = checked_git(git, root, &["rev-parse", "HEAD"], cancel, proxy, "无法确认当前提交")?.text();
-    if !status.stdout.is_empty() || now != initial { return Ok(UpdateOutcome::SkippedDirty); }
     let head = checked_git(git, root, &["rev-parse", "FETCH_HEAD"], cancel, proxy, "未取得有效远端提交")?.text();
-    if !run_git(git, root, &["merge-base", "--is-ancestor", "HEAD", "FETCH_HEAD"], cancel, proxy)?.success() {
-        return Ok(UpdateOutcome::SkippedDiverged);
+    // 等价 deploy.git 的 reset --hard：只重写仓库跟踪的文件，未跟踪文件原样保留，
+    // 不执行 git clean，也不会改写 origin。游离 HEAD 与旧分支会在这一步被对齐。
+    checked_git(git, root, &["checkout", "-f", "-B", &selected.branch, "FETCH_HEAD"], cancel, proxy,
+        "无法对齐到所选分支，请检查本地文件占用或 Git 状态后重试")?;
+    info!("Repository aligned to the selected branch without cleaning untracked files");
+    Ok(if initial == head { UpdateOutcome::Current } else { UpdateOutcome::Updated })
+}
+
+/// 删除上次异常中断遗留的 Git 锁文件，对应上游 deploy.git 的固定清理步骤。
+/// 只处理已知锁路径，且仅删除普通文件，不跟随链接。
+fn remove_stale_locks(root: &Path, branch: &str) {
+    let mut paths = vec![root.join(".git/index.lock"), root.join(".git/HEAD.lock")];
+    if validate_branch(branch).is_ok() {
+        paths.push(root.join(".git/refs/heads").join(format!("{branch}.lock")));
     }
-    if current != selected.branch {
-        let target = format!("refs/heads/{}", selected.branch);
-        let local = run_git(git, root, &["rev-parse", "--verify", &target], cancel, proxy)?;
-        if local.success() {
-            if !run_git(git, root, &["merge-base", "--is-ancestor", &target, "FETCH_HEAD"], cancel, proxy)?.success() {
-                return Ok(UpdateOutcome::SkippedDiverged);
-            }
-            checked_git(git, root, &["checkout", "--no-overwrite-ignore", &selected.branch], cancel, proxy, "无法切换分支；未强制覆盖文件")?;
-        } else {
-            checked_git(git, root, &["checkout", "--no-overwrite-ignore", "-b", &selected.branch, "FETCH_HEAD"], cancel, proxy, "无法创建所选分支；未强制覆盖文件")?;
+    for path in paths {
+        if !fs::symlink_metadata(&path).is_ok_and(|metadata| metadata.is_file()) { continue; }
+        match fs::remove_file(&path) {
+            Ok(()) => info!("Removed stale Git lock {path:?}"),
+            Err(error) => warn!("Failed to remove stale Git lock {path:?}: {error}"),
         }
     }
-    checked_git(git, root, &["-c", "core.hooksPath=", "merge", "--ff-only", "--no-edit", "FETCH_HEAD"], cancel, proxy,
-        "无法快进合并；已保留本地提交，未执行重置")?;
-    info!("Repository update completed without changing origin or resetting local commits");
-    Ok(if initial == head && current == selected.branch { UpdateOutcome::Current } else { UpdateOutcome::Updated })
 }
 
 struct GitOutput { status: ExitStatus, stdout: Vec<u8> }
@@ -267,7 +373,7 @@ fn run_git(git: &Path, root: &Path, args: &[&str], cancel: &AtomicBool, proxy: O
             let stdout = receiver.recv_timeout(Duration::from_secs(2)).ok().and_then(|v| v.ok()).unwrap_or_default();
             return Ok(GitOutput { status, stdout });
         }
-        if Instant::now() >= deadline { bail!("Git 操作超时，已停止任务；现有工作文件未强制重置"); }
+        if Instant::now() >= deadline { bail!("Git 操作超时，已停止任务；现有文件未被执行强制对齐"); }
         thread::sleep(Duration::from_millis(50));
     }
 }
@@ -295,11 +401,104 @@ mod tests {
         assert!(validate_url("ext::echo secret").is_err());
     }
     #[test]
-    fn dirty_worktree_is_skipped_before_fetch_and_preserved() {
-        let (_temp, source, local) = fixture(); commit(&source, "two"); fs::write(local.join("tracked.txt"), "my changes").unwrap();
+    fn repository_settings_are_synced_into_deploy_yaml() {
+        let temp = tempfile::tempdir().unwrap();
+        fs::create_dir_all(temp.path().join("config")).unwrap();
+        let path = temp.path().join("config/deploy.yaml");
+        fs::write(&path, "Deploy:\n  Git:\n    # 仓库\n    Repository: http://old/repo.git\n    Branch: master\n    AutoUpdate: true\n  Python:\n    PythonExecutable: ./toolkit/python.exe\n").unwrap();
+        let value = Repository { url: "http://user:pass@example.invalid:3000/ReDawn/alas.git".into(), branch: "ReDawnUI".into() };
+        assert!(sync_deploy_yaml(temp.path(), &value).unwrap());
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(text.contains("Repository: http://user:pass@example.invalid:3000/ReDawn/alas.git"));
+        assert!(text.contains("Branch: ReDawnUI"));
+        assert!(!text.contains("Branch: master"));
+        assert!(text.contains("# 仓库") && text.contains("AutoUpdate: true"));
+        assert!(text.contains("PythonExecutable: ./toolkit/python.exe"));
+        let parsed: serde_json::Value = serde_yaml::from_str(&text).unwrap();
+        assert_eq!(parsed["Deploy"]["Git"]["Repository"], serde_json::json!(value.url));
+        assert_eq!(parsed["Deploy"]["Git"]["Branch"], "ReDawnUI");
+    }
+    #[test]
+    fn missing_branch_is_inserted_under_git_without_touching_other_sections() {
+        let temp = tempfile::tempdir().unwrap();
+        fs::create_dir_all(temp.path().join("config")).unwrap();
+        let path = temp.path().join("config/deploy.yaml");
+        fs::write(&path, "Deploy:\n  Git:\n    Repository: http://old/repo.git\n  Python:\n    PythonExecutable: ./toolkit/python.exe\n").unwrap();
+        let value = Repository { url: "http://new/repo.git".into(), branch: "main".into() };
+        assert!(sync_deploy_yaml(temp.path(), &value).unwrap());
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(text.contains("    Repository: http://new/repo.git"));
+        assert!(text.contains("    Branch: main"));
+        assert!(text.find("Branch: main").unwrap() < text.find("  Python:").unwrap());
+        let parsed: serde_json::Value = serde_yaml::from_str(&text).unwrap();
+        assert_eq!(parsed["Deploy"]["Git"]["Branch"], "main");
+        assert_eq!(parsed["Deploy"]["Python"]["PythonExecutable"], "./toolkit/python.exe");
+    }
+    #[test]
+    fn deploy_yaml_is_not_created_when_absent() {
+        let temp = tempfile::tempdir().unwrap();
+        let value = Repository { url: "http://example.invalid/repo.git".into(), branch: "main".into() };
+        assert!(!sync_deploy_yaml(temp.path(), &value).unwrap());
+        assert!(!temp.path().join("config/deploy.yaml").exists());
+    }
+    #[test]
+    fn synced_values_with_special_characters_stay_valid_yaml() {
+        let temp = tempfile::tempdir().unwrap();
+        fs::create_dir_all(temp.path().join("config")).unwrap();
+        let path = temp.path().join("config/deploy.yaml");
+        fs::write(&path, "Deploy:\n  Git:\n    Repository: http://old/repo.git\n    Branch: master\n").unwrap();
+        let value = Repository { url: "https://example.invalid/a#b c.git".into(), branch: "tok#en".into() };
+        assert!(sync_deploy_yaml(temp.path(), &value).unwrap());
+        let parsed: serde_json::Value = serde_yaml::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(parsed["Deploy"]["Git"]["Repository"], serde_json::json!(value.url));
+        assert_eq!(parsed["Deploy"]["Git"]["Branch"], "tok#en");
+    }
+    #[test]
+    fn syncing_keeps_the_original_line_endings() {
+        let temp = tempfile::tempdir().unwrap();
+        fs::create_dir_all(temp.path().join("config")).unwrap();
+        let path = temp.path().join("config/deploy.yaml");
+        fs::write(&path, "Deploy:\r\n  Git:\r\n    Repository: http://old/repo.git\r\n    Branch: master\r\n").unwrap();
+        let value = Repository { url: "http://new/repo.git".into(), branch: "main".into() };
+        assert!(sync_deploy_yaml(temp.path(), &value).unwrap());
+        let text = fs::read_to_string(&path).unwrap();
+        assert_eq!(text.matches("\r\n").count(), 4);
+        assert!(!text.replace("\r\n", "").contains('\n'));
+        assert!(text.contains("Branch: main"));
+    }
+    #[test]
+    fn deploy_config_selection_matches_the_upstream_updater() {
+        let temp = tempfile::tempdir().unwrap();
+        fs::create_dir_all(temp.path().join("config")).unwrap();
+        fs::write(temp.path().join("config/deploy.yaml"),
+            "Deploy:\n  Git:\n    Repository: https://example.invalid/repo.git\n    Branch: ReDawnUI\n").unwrap();
+        let selected = deploy_selection(temp.path()).unwrap();
+        assert_eq!(selected.branch, "ReDawnUI");
+        assert!(selected.url.ends_with("repo.git"));
+        fs::write(temp.path().join("config/deploy.yaml"), "Deploy:\n  Git:\n    Repository: ''\n").unwrap();
+        assert!(deploy_selection(temp.path()).is_none());
+    }
+    #[test]
+    fn untracked_files_do_not_block_update_and_are_preserved() {
+        let (_temp, source, local) = fixture();
+        fs::write(local.join("user-notes.txt"), "mine").unwrap();
+        fs::create_dir_all(local.join("config")).unwrap();
+        fs::write(local.join("config/user.json"), "{}").unwrap();
+        commit(&source, "two");
         let selected = Repository { url: source.to_string_lossy().into_owned(), branch: "main".into() };
-        assert_eq!(update_at(&local, &git(), &selected, &AtomicBool::new(false), None).unwrap(), UpdateOutcome::SkippedDirty);
-        assert_eq!(fs::read_to_string(local.join("tracked.txt")).unwrap(), "my changes");
+        assert_eq!(update_at(&local, &git(), &selected, &AtomicBool::new(false), None).unwrap(), UpdateOutcome::Updated);
+        assert_eq!(fs::read_to_string(local.join("tracked.txt")).unwrap(), "two");
+        assert_eq!(fs::read_to_string(local.join("user-notes.txt")).unwrap(), "mine");
+        assert_eq!(fs::read_to_string(local.join("config/user.json")).unwrap(), "{}");
+    }
+    #[test]
+    fn modified_tracked_files_are_overwritten_like_reset_hard() {
+        let (_temp, source, local) = fixture();
+        commit(&source, "two");
+        fs::write(local.join("tracked.txt"), "my changes").unwrap();
+        let selected = Repository { url: source.to_string_lossy().into_owned(), branch: "main".into() };
+        assert_eq!(update_at(&local, &git(), &selected, &AtomicBool::new(false), None).unwrap(), UpdateOutcome::Updated);
+        assert_eq!(fs::read_to_string(local.join("tracked.txt")).unwrap(), "two");
     }
     #[test]
     fn changed_source_fast_forwards_without_replacing_origin() {
@@ -312,11 +511,22 @@ mod tests {
         assert_eq!(fs::read_to_string(local.join("tracked.txt")).unwrap(), "new source");
     }
     #[test]
-    fn divergent_local_commits_are_never_reset() {
-        let (_temp, source, local) = fixture(); commit(&source, "remote"); commit(&local, "local"); let before = cmd(&local, &["rev-parse", "HEAD"]);
+    fn divergent_local_commits_are_aligned_to_the_selected_branch() {
+        let (_temp, source, local) = fixture(); commit(&local, "local work");
+        let local_head = cmd(&local, &["rev-parse", "HEAD"]); commit(&source, "remote");
         let selected = Repository { url: source.to_string_lossy().into_owned(), branch: "main".into() };
-        assert_eq!(update_at(&local, &git(), &selected, &AtomicBool::new(false), None).unwrap(), UpdateOutcome::SkippedDiverged);
-        assert_eq!(cmd(&local, &["rev-parse", "HEAD"]), before);
+        assert_eq!(update_at(&local, &git(), &selected, &AtomicBool::new(false), None).unwrap(), UpdateOutcome::Updated);
+        assert_ne!(cmd(&local, &["rev-parse", "HEAD"]), local_head);
+        assert_eq!(cmd(&local, &["rev-parse", "HEAD"]), cmd(&source, &["rev-parse", "HEAD"]));
+        assert_eq!(fs::read_to_string(local.join("tracked.txt")).unwrap(), "remote");
+    }
+    #[test]
+    fn detached_head_is_attached_to_the_selected_branch() {
+        let (_temp, source, local) = fixture();
+        cmd(&local, &["checkout", "--quiet", "--detach"]);
+        let selected = Repository { url: source.to_string_lossy().into_owned(), branch: "main".into() };
+        assert_eq!(update_at(&local, &git(), &selected, &AtomicBool::new(false), None).unwrap(), UpdateOutcome::Current);
+        assert_eq!(cmd(&local, &["branch", "--show-current"]), "main");
     }
     #[test]
     fn editable_branch_is_applied_on_next_update_when_fast_forward_is_possible() {
