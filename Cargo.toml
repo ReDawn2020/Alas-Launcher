@@ -1,6 +1,6 @@
 [package]
 name = "azurpilot"
-version = "3.1.4-redawn.6"
+version = "3.1.4-redawn.7"
 description = "AzurPilot launcher built with Tauri"
 authors = ["Jianfeng Zhang <swordfeng123@gmail.com>", "茗 <152146621+wess09@users.noreply.github.com>"]
 edition = "2021"
