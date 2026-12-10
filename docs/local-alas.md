@@ -60,7 +60,7 @@ requirements 模式使用私有目录内临时生成的 `requirements-compatible
 
 ### 前端构建
 
-依赖/源码更新会改变指纹；指纹未变且已有 `frontend/dist/index.html` 时直接复用。否则用私有目录内的 Node.js 24 便携包，通过仓库自带的 `prepare_frontend(rebuild=True)` 构建，不覆盖源码。
+每次启动先检查仓库：若本次把仓库跟踪的代码对齐到了**新的提交**（`Updated`），启动器会**删除本地 `frontend/dist` 与构建指纹**，再用私有目录内的 Node.js 24 便携包通过仓库自带的 `prepare_frontend(rebuild=True)` 完整重建一次，避免旧 chunk 被复用。没有更新时按指纹复用：指纹未变且已有 `frontend/dist/index.html` 就直接跳过。依赖文件（`package-lock.json` 等）或 `frontend/src` 变化同样会改变指纹并触发重建。构建不覆盖源码。
 
 ## 本地代理
 

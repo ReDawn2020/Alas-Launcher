@@ -269,9 +269,23 @@ pub(crate) fn apply_proxy_env(command: &mut Command, sources: &Preferences) {
     }
 }
 
-fn build_frontend(python: &Path, sources: &Preferences, cancel: Arc<AtomicBool>, progress: &mut impl FnMut(SplashUpdate)) -> Result<()> {
+/// 判断能否复用现有前端构建：强制重建、产物缺失或指纹不一致时都必须构建。
+fn reuse_frontend_build(force: bool, index: &Path, record: &Path, fingerprint: &str) -> bool {
+    !force && index.is_file() && fs::read_to_string(record).is_ok_and(|old| old == fingerprint)
+}
+
+fn build_frontend(python: &Path, sources: &Preferences, cancel: Arc<AtomicBool>, progress: &mut impl FnMut(SplashUpdate), force: bool) -> Result<()> {
     let root = azurpilot_repo_dir();
-    let dist = root.join("frontend/dist/index.html");
+    let dist = root.join("frontend/dist");
+    let record = private_root().join("frontend-fingerprint.txt");
+    if force {
+        // 仓库更新到新提交后从零重建：删除本地构建产物与指纹，避免旧 chunk 复用。
+        crate::fs_util::remove_dir_all_with_retry(&dist, &cancel)?;
+        if let Err(error) = fs::remove_file(&record) {
+            if error.kind() != std::io::ErrorKind::NotFound { return Err(error.into()); }
+        }
+        info!("Removed the local frontend build after repository update");
+    }
     // 依赖/源码更新会改变指纹；已有匹配构建直接复用。
     let mut digest = Sha256::new();
     digest.update(fingerprint(&root).as_bytes());
@@ -285,8 +299,7 @@ fn build_frontend(python: &Path, sources: &Preferences, cancel: Arc<AtomicBool>,
     }
     source_hash(&root.join("frontend/src"), &mut digest)?;
     let fingerprint = format!("{:x}", digest.finalize());
-    let record = private_root().join("frontend-fingerprint.txt");
-    if dist.is_file() && fs::read_to_string(&record).is_ok_and(|old| old == fingerprint) { return Ok(()); }
+    if reuse_frontend_build(force, &dist.join("index.html"), &record, &fingerprint) { return Ok(()); }
     progress(SplashUpdate::loading(rust_i18n::t!("setup.building_frontend"), rust_i18n::t!("setup.building_frontend_detail"), 82));
     // Node 的安装目录同样放在启动器私有目录。
     let node = crate::nodejs::ensure(&components::tools_dir(), python, cancel.clone(), sources, &mut *progress)?;
@@ -302,14 +315,16 @@ pub fn setup_azurpilot_repo(mut progress: impl FnMut(SplashUpdate), cancel: Arc<
     let root = azurpilot_repo_dir();
     progress(SplashUpdate::loading(rust_i18n::t!("setup.preparing_workspace"), rust_i18n::t!("setup.checking_env"), 5));
     if components::deployment_required(&root) { components::deploy(&root, &mut progress, cancel.clone(), false, &settings.sources)?; }
+    let mut repository_updated = false;
     if !skip {
         let outcome = repository::update(&root, &cancel, settings.sources.normalized_proxy().as_deref())?;
+        repository_updated = outcome == repository::UpdateOutcome::Updated;
         info!("{}", outcome.detail());
         progress(SplashUpdate::loading(rust_i18n::t!("setup.code_update"), outcome.detail(), 25));
     }
     if !root.join("gui.py").is_file() { bail!("未找到 Alas 的 gui.py。请先在设置中填写仓库地址和分支，或使用 --repo-dir 指定已有仓库。"); }
     let python = prepare_python(&root, &settings.sources, cancel.clone(), &mut progress, false)?;
-    build_frontend(&python, &settings.sources, cancel.clone(), &mut progress)?;
+    build_frontend(&python, &settings.sources, cancel.clone(), &mut progress, repository_updated)?;
     progress(SplashUpdate::loading(rust_i18n::t!("setup.finishing"), rust_i18n::t!("setup.ready_to_launch"), 94));
     Ok(())
 }
@@ -317,7 +332,7 @@ pub fn repair_environment(mut progress: impl FnMut(SplashUpdate), cancel: Arc<At
     let root = azurpilot_repo_dir();
     components::repair(&root, &mut progress, cancel.clone(), sources)?;
     let python = prepare_python(&root, sources, cancel.clone(), &mut progress, true)?;
-    build_frontend(&python, sources, cancel, &mut progress)
+    build_frontend(&python, sources, cancel, &mut progress, false)
 }
 
 #[cfg(test)]
@@ -351,9 +366,24 @@ mod tests {
         let cancel = Arc::new(AtomicBool::new(false));
         let sources = Preferences::default();
         let python = prepare_python(&root, &sources, cancel.clone(), &mut |_| {}, false).unwrap();
-        build_frontend(&python, &sources, cancel, &mut |_| {}).unwrap();
+        build_frontend(&python, &sources, cancel, &mut |_| {}, false).unwrap();
         assert!(python.is_file());
         assert!(runtime_record().is_file());
+    }
+
+    #[test]
+    fn frontend_build_is_reused_only_when_fingerprint_matches_and_not_forced() {
+        let temp = tempfile::tempdir().unwrap();
+        let index = temp.path().join("dist/index.html");
+        let record = temp.path().join("frontend-fingerprint.txt");
+        assert!(!reuse_frontend_build(false, &index, &record, "x"));
+        fs::create_dir_all(index.parent().unwrap()).unwrap();
+        fs::write(&index, "html").unwrap();
+        assert!(!reuse_frontend_build(false, &index, &record, "x"));
+        fs::write(&record, "x").unwrap();
+        assert!(reuse_frontend_build(false, &index, &record, "x"));
+        assert!(!reuse_frontend_build(false, &index, &record, "y"));
+        assert!(!reuse_frontend_build(true, &index, &record, "x"));
     }
 
     #[test]
