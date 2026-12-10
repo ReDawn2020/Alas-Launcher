@@ -41,7 +41,7 @@ import {
 } from "@fluentui/react-components";
 import { command, SETTINGS_CHANGED_EVENT } from "./bridge";
 import { TinyColor } from "@ctrl/tinycolor";
-import type { LauncherSettings, RepositorySettings } from "./types";
+import type { LauncherSettings, RepositoryDirectory, RepositorySettings, UpdateStatus } from "./types";
 import { resolveSettings } from "./settings";
 import { normalizeHex } from "./theme";
 import styles from "./launcher.module.css";
@@ -103,6 +103,21 @@ export function SettingsDialog({
   repositoryHint,
   repositorySaveLabel,
   repositorySavedLabel,
+  repositoryDirGroupLabel,
+  repositoryDirLabel,
+  repositoryDirHint,
+  repositoryDirSaveLabel,
+  repositoryDirSavedLabel,
+  repositoryDirPickLabel,
+  repositoryDirClearLabel,
+  updateGroupLabel,
+  updateCurrentLabel,
+  updateLatestLabel,
+  updateCheckLabel,
+  updateApplyLabel,
+  updateUpToDateLabel,
+  updateNotConfiguredLabel,
+  currentVersion,
   languageLabel,
   autoLanguageLabel,
   accentColorLabel,
@@ -139,6 +154,21 @@ export function SettingsDialog({
   repositoryHint: string;
   repositorySaveLabel: string;
   repositorySavedLabel: string;
+  repositoryDirGroupLabel: string;
+  repositoryDirLabel: string;
+  repositoryDirHint: string;
+  repositoryDirSaveLabel: string;
+  repositoryDirSavedLabel: string;
+  repositoryDirPickLabel: string;
+  repositoryDirClearLabel: string;
+  updateGroupLabel: string;
+  updateCurrentLabel: string;
+  updateLatestLabel: string;
+  updateCheckLabel: string;
+  updateApplyLabel: string;
+  updateUpToDateLabel: string;
+  updateNotConfiguredLabel: string;
+  currentVersion: string;
   languageLabel: string;
   autoLanguageLabel: string;
   accentColorLabel: string;
@@ -173,6 +203,12 @@ export function SettingsDialog({
   const [repository, setRepository] = useState<RepositorySettings | null>(null);
   const [repositoryDraft, setRepositoryDraft] = useState<RepositorySettings>({ url: "", branch: "" });
   const [repositorySaved, setRepositorySaved] = useState(false);
+  const [repositoryDirectory, setRepositoryDirectory] = useState<RepositoryDirectory | null>(null);
+  const [repositoryDirectoryDraft, setRepositoryDirectoryDraft] = useState("");
+  const [repositoryDirectorySaved, setRepositoryDirectorySaved] = useState(false);
+  const [updateInfo, setUpdateInfo] = useState<UpdateStatus | null>(null);
+  const [updateBusy, setUpdateBusy] = useState(false);
+  const [updateError, setUpdateError] = useState("");
   const [proxyDraft, setProxyDraft] = useState<string | null>(null);
   const savingRef = useRef(false);
   useInstantDialog();
@@ -184,6 +220,11 @@ export function SettingsDialog({
     void command<RepositorySettings>("repository_get")
       .then((value) => {
         if (!disposed && value) { setRepository(value); setRepositoryDraft(value); }
+      })
+      .catch((error) => { if (!disposed) setError(String(error)); });
+    void command<RepositoryDirectory>("repository_directory_get")
+      .then((value) => {
+        if (!disposed && value) { setRepositoryDirectory(value); setRepositoryDirectoryDraft(value.saved); }
       })
       .catch((error) => { if (!disposed) setError(String(error)); });
     return () => {
@@ -251,6 +292,51 @@ export function SettingsDialog({
   const repositoryChanged = repository !== null && (
     repositoryDraft.url.trim() !== repository.url || repositoryDraft.branch.trim() !== repository.branch
   );
+  const saveRepositoryDirectory = async () => {
+    if (!repositoryDirectory || savingRef.current) return;
+    savingRef.current = true;
+    setSaving(true);
+    setError("");
+    setRepositoryDirectorySaved(false);
+    try {
+      const saved = await command<RepositoryDirectory>("repository_directory_set", { path: repositoryDirectoryDraft.trim() });
+      setRepositoryDirectory(saved);
+      setRepositoryDirectoryDraft(saved.saved);
+      setRepositoryDirectorySaved(true);
+    } catch (error) { setError(String(error)); }
+    finally { savingRef.current = false; setSaving(false); }
+  };
+  const pickRepositoryDirectory = async () => {
+    if (savingRef.current) return;
+    savingRef.current = true;
+    setSaving(true);
+    setError("");
+    try {
+      const picked = await command<string | null>("repository_directory_pick");
+      if (picked) {
+        setRepositoryDirectoryDraft(picked);
+        setRepositoryDirectorySaved(false);
+      }
+    } catch (error) { setError(String(error)); }
+    finally { savingRef.current = false; setSaving(false); }
+  };
+  const repositoryDirectoryChanged = repositoryDirectory !== null && repositoryDirectoryDraft.trim() !== repositoryDirectory.saved;
+  const checkLauncherUpdate = async () => {
+    if (updateBusy) return;
+    setUpdateBusy(true);
+    setUpdateError("");
+    try { setUpdateInfo(await command<UpdateStatus>("launcher_update_check")); }
+    catch (error) { setUpdateError(String(error)); }
+    finally { setUpdateBusy(false); }
+  };
+  const applyLauncherUpdate = async () => {
+    if (updateBusy) return;
+    setUpdateBusy(true);
+    setUpdateError("");
+    try { await command<null>("launcher_update_apply"); }
+    catch (error) { setUpdateError(String(error)); }
+    finally { setUpdateBusy(false); }
+  };
   const accentValue = normalizeHex(settings?.accentColor ?? "") ?? defaultAccentColor;
   const parsedHexDraft = normalizeHex(hexDraft);
   const onColorChange: ColorPickerProps["onColorChange"] = (_event, data) => {
@@ -274,6 +360,53 @@ export function SettingsDialog({
             {error && <p role="alert" data-selectable>{error}</p>}
             {settings && (
               <div className={styles.settingsRows}>
+                <div className={styles.settingsGroupTitle}>{repositoryDirGroupLabel}</div>
+                <p className={styles.repositoryHint}>{repositoryDirHint}</p>
+                {repositoryDirectory?.warning && (
+                  <p className={styles.repositoryHint} role="alert">{repositoryDirectory.warning}</p>
+                )}
+                {repositoryDirectory && <div className={styles.repositoryForm}>
+                  <label className={styles.repositoryField}>
+                    <span>{repositoryDirLabel}</span>
+                    <Input aria-label={repositoryDirLabel} value={repositoryDirectoryDraft} disabled={saving}
+                      placeholder={repositoryDirectory.resolved}
+                      onChange={(_event, data) => {
+                        setRepositoryDirectoryDraft(data.value);
+                        setRepositoryDirectorySaved(false);
+                      }} />
+                  </label>
+                  <div className={styles.repositoryActions}>
+                    <Button type="button" size="small" disabled={saving} onClick={() => void pickRepositoryDirectory()}>
+                      {repositoryDirPickLabel}
+                    </Button>
+                    <Button type="button" size="small" disabled={saving || !repositoryDirectoryDraft}
+                      onClick={() => { setRepositoryDirectoryDraft(""); setRepositoryDirectorySaved(false); }}>
+                      {repositoryDirClearLabel}
+                    </Button>
+                    {repositoryDirectorySaved && <span role="status">{repositoryDirSavedLabel}</span>}
+                    <Button type="button" size="small" disabled={saving || !repositoryDirectoryChanged}
+                      onClick={() => void saveRepositoryDirectory()}>
+                      {repositoryDirSaveLabel}
+                    </Button>
+                  </div>
+                </div>}
+                <div className={styles.settingsGroupTitle}>{updateGroupLabel}</div>
+                <p className={styles.repositoryHint}>
+                  {updateCurrentLabel}: {currentVersion}
+                  {updateInfo?.latest ? ` · ${updateLatestLabel}: ${updateInfo.latest}` : ""}
+                  {updateInfo && !updateInfo.configured ? ` · ${updateNotConfiguredLabel}` : ""}
+                  {updateInfo?.configured && !updateInfo.available ? ` · ${updateUpToDateLabel}` : ""}
+                </p>
+                {updateInfo?.notes && <p className={styles.repositoryHint}>{updateInfo.notes}</p>}
+                <div className={styles.repositoryActions}>
+                  <Button type="button" size="small" disabled={updateBusy || saving} onClick={() => void checkLauncherUpdate()}>
+                    {updateCheckLabel}
+                  </Button>
+                  <Button type="button" size="small" disabled={updateBusy || saving || !updateInfo?.available} onClick={() => void applyLauncherUpdate()}>
+                    {updateApplyLabel}
+                  </Button>
+                </div>
+                {updateError && <p role="alert">{updateError}</p>}
                 <div className={styles.settingsGroupTitle}>{interfaceGroupLabel}</div>
                 <SettingCard icon={Globe16Regular} title={languageLabel}>
                   <Dropdown aria-label={languageLabel} disabled={saving}

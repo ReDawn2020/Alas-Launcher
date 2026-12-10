@@ -31,6 +31,7 @@ use tauri::Emitter;
 #[cfg(any(windows, target_os = "macos"))]
 use tauri::tray::TrayIconBuilder;
 use tauri::{Manager, State, WebviewWindow};
+use tauri_plugin_dialog::DialogExt;
 use tracing::{debug, info, warn};
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize)]
@@ -953,6 +954,118 @@ fn repository_set(window: WebviewWindow, controller: State<'_, Arc<Launcher>>, r
     drop(model);
     result
 }
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RepositoryDirectory {
+    /// 设置页保存的便携目录；空串表示使用 exe 旁的 `.alas` / `Alas`。
+    saved: String,
+    /// 本次进程实际使用的源码仓库目录。
+    resolved: String,
+    /// 本次进程实际使用的数据目录（`.alas`）。
+    data_dir: String,
+    /// 目标 Alas 目录不完整时的提示；正常为 null。
+    warning: Option<String>,
+}
+
+fn repository_directory_snapshot() -> RepositoryDirectory {
+    let resolved = crate::setup::azurpilot_repo_dir();
+    RepositoryDirectory {
+        saved: crate::repository::saved_portable_root()
+            .map(|path| path.to_string_lossy().into_owned())
+            .unwrap_or_default(),
+        warning: crate::setup::repository_warning(&resolved),
+        resolved: resolved.to_string_lossy().into_owned(),
+        data_dir: crate::repository::data_dir().to_string_lossy().into_owned(),
+    }
+}
+
+#[tauri::command]
+fn repository_directory_get(window: WebviewWindow) -> Result<RepositoryDirectory, String> {
+    authorize(&window, true)?;
+    Ok(repository_directory_snapshot())
+}
+
+#[tauri::command]
+fn repository_directory_set(
+    window: WebviewWindow,
+    controller: State<'_, Arc<Launcher>>,
+    path: String,
+) -> Result<RepositoryDirectory, String> {
+    authorize(&window, true)?;
+    let model = controller.lock_model();
+    if model.active || model.exiting || model.view.backend_running {
+        return Err(t!("launcher.busy").to_string());
+    }
+    let trimmed = path.trim().to_owned();
+    let result = crate::repository::save_portable_root(
+        if trimmed.is_empty() { None } else { Some(std::path::Path::new(&trimmed)) },
+    )
+    .map(|saved| {
+        let mut snapshot = repository_directory_snapshot();
+        // 保存后尚未重启：resolved/dataDir 仍是旧位置，只提示新目录里的 Alas 是否完整。
+        if let Some(root) = saved.as_ref() {
+            snapshot.warning = crate::setup::repository_warning(&root.join("Alas"));
+        }
+        snapshot
+    })
+    .map_err(|error| format!("{error:#}"));
+    drop(model);
+    result
+}
+
+/// 打开系统目录选择框；返回选中的绝对路径（不立即保存，由设置页确认后调用 set）。
+#[tauri::command]
+async fn repository_directory_pick(
+    app: tauri::AppHandle,
+    window: WebviewWindow,
+    controller: State<'_, Arc<Launcher>>,
+) -> Result<Option<String>, String> {
+    authorize(&window, true)?;
+    {
+        let model = controller.lock_model();
+        if model.active || model.exiting || model.view.backend_running {
+            return Err(t!("launcher.busy").to_string());
+        }
+    }
+    let (sender, receiver) = std::sync::mpsc::channel();
+    app.dialog().file().set_parent(&window).pick_folder(move |path| {
+        let _ = sender.send(path.and_then(|path| path.into_path().ok()));
+    });
+    let picked = tauri::async_runtime::spawn_blocking(move || receiver.recv())
+        .await
+        .map_err(|error| error.to_string())?
+        .map_err(|error| error.to_string())?;
+    Ok(picked.map(|path| path.to_string_lossy().into_owned()))
+}
+
+#[tauri::command]
+fn launcher_update_check(window: WebviewWindow) -> Result<crate::self_update::UpdateStatus, String> {
+    authorize(&window, true)?;
+    crate::self_update::check().map_err(|error| format!("{error:#}"))
+}
+
+#[tauri::command]
+fn launcher_update_apply(
+    window: WebviewWindow,
+    app: tauri::AppHandle,
+    controller: State<'_, Arc<Launcher>>,
+) -> Result<(), String> {
+    authorize(&window, true)?;
+    {
+        let model = controller.lock_model();
+        if model.active || model.exiting || model.view.backend_running {
+            return Err(t!("launcher.busy").to_string());
+        }
+    }
+    let allow_exit = controller.allow_exit.clone();
+    std::thread::spawn(move || {
+        if let Err(error) = crate::self_update::apply(&app, &allow_exit) {
+            tracing::warn!("Launcher self-update failed: {error:#}");
+        }
+    });
+    Ok(())
+}
+
 #[tauri::command]
 fn launcher_open_webui(
     window: WebviewWindow,
@@ -1006,6 +1119,7 @@ pub(crate) fn run() -> Result<()> {
     let allow_exit = Arc::new(AtomicBool::new(false));
     let allow_for_setup = allow_exit.clone();
     let allow_for_run = allow_exit.clone();
+    let allow_for_update = allow_for_run.clone();
     let port = WebuiLaunchConfig::from_deploy_config(get_deploy_config().as_ref()).port;
     let preview_deploy =
         cfg!(debug_assertions) && std::env::args().any(|arg| arg == "--preview-deploy");
@@ -1033,7 +1147,8 @@ pub(crate) fn run() -> Result<()> {
         }))
         .invoke_handler(tauri::generate_handler![
             launcher_context, launcher_snapshot, launcher_start, launcher_deploy, launcher_stop, launcher_repair,
-            repository_get, repository_set, launcher_open_webui, launcher_show_home,
+            repository_get, repository_set, repository_directory_get, repository_directory_set, repository_directory_pick,
+            launcher_update_check, launcher_update_apply, launcher_open_webui, launcher_show_home,
             launcher_cancel_and_exit, launcher_cancel, launcher_back,
             crate::save_as, crate::download_today_gui_log, crate::download_today_launcher_log, crate::retry_backend_connection,
             crate::download_log_archive, crate::prompt_log_archive_path,
@@ -1065,6 +1180,7 @@ pub(crate) fn run() -> Result<()> {
             }
             create_tray(app)?;
             controller.dispatch();
+            crate::self_update::spawn_check(app.handle().clone(), allow_for_update.clone());
             if !minimized { show_launcher_home(app.handle())?; }
             if preview_deploy {
                 controller.change(|model| { model.view.update_checked = true; model.view.deployment_required = true; model.touch(); });

@@ -20,25 +20,65 @@ pub fn azurpilot_repo_dir() -> PathBuf {
             .or_else(|| env::var_os("ALAS_REPO_DIR").or_else(|| env::var_os("AZURPILOT_REPO_DIR")).map(PathBuf::from));
         let cwd = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
         if let Some(path) = explicit { return if path.is_absolute() { path } else { cwd.join(path) }; }
+        // 设置页选过安装目录时，它就是权威目标（`<安装目录>\Alas`），不再猜别的目录。
+        if let Some(root) = crate::repository::saved_portable_root() { return root.join("Alas"); }
         let exe = env::current_exe().ok().and_then(|path| path.parent().map(Path::to_owned)).unwrap_or_else(|| cwd.clone());
-        // 只认 exe 所在目录与其相邻的 `Alas`，不再泛搜上一级/当前目录，
-        // 避免便携包在新电脑上误命中其他盘已有的 Alas 仓库。
+        // 没有安装目录时优先使用已经存在 `gui.py` 的完整目录（exe 所在目录、相邻的
+        // `Alas` 等）；都没有时才退回老启动器方案：用 exe 相邻的 `Alas` 作为默认仓库
+        // 的克隆目标，不再要求用户先手动填写仓库设置。
         let mut candidates = vec![exe.clone(), exe.join("Alas")];
         #[cfg(debug_assertions)]
         candidates.push(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../Alas"));
         #[cfg(target_os = "macos")]
         candidates.push(exe.join("../Alas"));
-        candidates.into_iter().find(|path| path.join("gui.py").is_file())
-            // 找不到已有仓库时回退到 exe 相邻的 `Alas` 子目录，让用户在启动器里
-            // 填地址后把源码克隆到 exe 旁，而不是污染全局 backend 目录。
+        candidates.iter()
+            .find(|path| path.join("gui.py").is_file() && repo_dependencies_ready(path))
+            .or_else(|| candidates.iter().find(|path| path.join("gui.py").is_file()))
+            .cloned()
             .unwrap_or_else(|| exe.join("Alas"))
     }).clone()
 }
 
+/// 目录是否具备启动所需的依赖清单与源码，用于在候选目录中优先选完整仓库。
+fn repo_dependencies_ready(root: &Path) -> bool {    let uv = root.join("pyproject.toml").is_file() && root.join("uv.lock").is_file();
+    let legacy = root.join("requirements.txt").is_file();
+    (uv || legacy) && root.join("module").is_dir()
+}
+
+/// 路径比较：容忍 Windows 的 `\\?\` 前缀与大小写差异。
+fn same_path(left: &Path, right: &Path) -> bool {
+    #[cfg(windows)]
+    let normalize = |path: &Path| path.to_string_lossy().trim_start_matches(r"\\?\").replace('/', "\\").to_lowercase();
+    #[cfg(not(windows))]
+    let normalize = |path: &Path| path.to_string_lossy().replace("//", "/");
+    normalize(left) == normalize(right)
+}
+
+/// 有 `gui.py` 但明显不完整时给出可读原因，避免走到依赖检查才报晦涩错误。
+fn repo_incomplete_reason(root: &Path) -> Option<&'static str> {
+    if !root.join("gui.py").is_file() { return None; }
+    let uv = root.join("pyproject.toml").is_file() && root.join("uv.lock").is_file();
+    let legacy = root.join("requirements.txt").is_file();
+    if !uv && !legacy { return Some("缺少 pyproject.toml + uv.lock 或 requirements.txt 依赖清单"); }
+    if !root.join("module").is_dir() { return Some("缺少 module/ 源码目录"); }
+    None
+}
+
+/// 设置页/启动错误用：目录不完整时返回可直接展示的中文提示。
+pub(crate) fn repository_warning(root: &Path) -> Option<String> {
+    repo_incomplete_reason(root).map(|reason| format!(
+        "目录 {} 不是完整的 Alas：{}。请选择完整目录，或清空「启动目录」让启动器按默认仓库克隆。",
+        root.display(),
+        reason
+    ))
+}
+
 pub fn setup_environment() -> Result<()> {
     let root = azurpilot_repo_dir();
-    fs::create_dir_all(&root)?;
-    env::set_current_dir(root)?;
+    // 首次启动、还没选安装目录时不要创建 `.alas` / `Alas`；等用户点「启动」
+    // 由 setup_azurpilot_repo 创建。
+    if !root.is_dir() { return Ok(()); }
+    env::set_current_dir(&root)?;
     Ok(())
 }
 pub fn get_deploy_config() -> Option<Value> {
@@ -313,6 +353,15 @@ fn build_frontend(python: &Path, sources: &Preferences, cancel: Arc<AtomicBool>,
 }
 pub fn setup_azurpilot_repo(mut progress: impl FnMut(SplashUpdate), cancel: Arc<AtomicBool>, skip: bool, settings: &Settings) -> Result<()> {
     let root = azurpilot_repo_dir();
+    // 安装目录在本次进程中改过（还没重启）：提示重启，避免装到旧位置。
+    if let Some(base) = crate::repository::saved_portable_root() {
+        if !same_path(&base.join("Alas"), &root) {
+            bail!("安装目录已更改，请重启启动器后再启动。");
+        }
+    }
+    // 点「启动」时才创建安装目录下的 `Alas`（首次启动前保持磁盘干净）。
+    fs::create_dir_all(&root)?;
+    env::set_current_dir(&root)?;
     progress(SplashUpdate::loading(rust_i18n::t!("setup.preparing_workspace"), rust_i18n::t!("setup.checking_env"), 5));
     if components::deployment_required(&root) { components::deploy(&root, &mut progress, cancel.clone(), false, &settings.sources)?; }
     let mut repository_updated = false;
@@ -322,7 +371,16 @@ pub fn setup_azurpilot_repo(mut progress: impl FnMut(SplashUpdate), cancel: Arc<
         info!("{}", outcome.detail());
         progress(SplashUpdate::loading(rust_i18n::t!("setup.code_update"), outcome.detail(), 25));
     }
-    if !root.join("gui.py").is_file() { bail!("未找到 Alas 的 gui.py。请先在设置中填写仓库地址和分支，或使用 --repo-dir 指定已有仓库。"); }
+    if !root.join("gui.py").is_file() {
+        bail!("未找到 Alas 的 gui.py。请在设置 →「启动目录」里选择完整目录、填写仓库地址，或清空启动目录后让启动器按默认仓库克隆。");
+    }
+    if let Some(reason) = repo_incomplete_reason(&root) {
+        bail!(
+            "目录 {} 看起来不是完整的 Alas：{}。请在设置 →「启动目录」里选择完整目录，或清空后重启让启动器按默认仓库克隆。",
+            root.display(),
+            reason
+        );
+    }
     let python = prepare_python(&root, &settings.sources, cancel.clone(), &mut progress, false)?;
     build_frontend(&python, &settings.sources, cancel.clone(), &mut progress, repository_updated)?;
     progress(SplashUpdate::loading(rust_i18n::t!("setup.finishing"), rust_i18n::t!("setup.ready_to_launch"), 94));
@@ -371,6 +429,21 @@ mod tests {
         assert!(runtime_record().is_file());
     }
 
+    #[test]
+    fn incomplete_repository_is_reported_before_dependency_setup() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        fs::write(root.join("gui.py"), "").unwrap();
+        assert!(repo_incomplete_reason(root).is_some());
+        fs::create_dir_all(root.join("module")).unwrap();
+        fs::write(root.join("requirements.txt"), "").unwrap();
+        assert!(repo_incomplete_reason(root).is_none());
+        assert!(repo_dependencies_ready(root));
+        fs::write(root.join("pyproject.toml"), "").unwrap();
+        fs::write(root.join("uv.lock"), "").unwrap();
+        assert!(repo_incomplete_reason(root).is_none());
+        assert!(repo_dependencies_ready(root));
+    }
     #[test]
     fn frontend_build_is_reused_only_when_fingerprint_matches_and_not_forced() {
         let temp = tempfile::tempdir().unwrap();

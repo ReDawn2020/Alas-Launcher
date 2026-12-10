@@ -1,9 +1,12 @@
 # 更新日志
 
-## 未发布
+## 3.1.4-redawn.2 - 2026-12-11
 
 - 启动更新改为上游 `deploy.git` 语义：fetch 后把仓库跟踪的文件强制对齐到所选分支（等价 `reset --hard`），只覆盖仓库跟踪的文件，不清理未跟踪文件，也不改写 origin；不再因未跟踪文件、本地修改或分叉而跳过更新，并补回残留 `index.lock`/`HEAD.lock` 清理。
 - 每次启动检查仓库：若对齐到了新提交，先删除本地 `frontend/dist` 与构建指纹，再完整重建一次前端；没有更新时仍按指纹复用已有构建。
+- 首次部署按老启动器方案：构建时经 `AZURPILOT_DEFAULT_REPOSITORY` / `AZURPILOT_DEFAULT_BRANCH` 指定默认仓库，未保存设置且目标目录为空时直接克隆，不再报“未找到 gui.py”。
+- 设置页新增「安装目录」：可浏览指定一个便携文件夹，`.alas`（运行数据/环境/设置）与 `Alas`（源码）都放在其中（保存后重启启动器生效）；选定后它就是权威目标。首次启动不再创建 `.alas`/`Alas`，点「启动」时才创建并安装；保存切换目录时会把设置库与仓库选择复制到新 `.alas`。
+- 启动器自更新：构建时用 `AZURPILOT_LAUNCHER_UPDATE_URL` 指定自建清单（Gitea 公开仓库），启动自动检查并在设置页提供「当前版本 / 最新版本 / 检查更新 / 立即更新」；下载校验 SHA-256 后替换 exe 并重启，失败回滚。详见 `docs/launcher-self-update-hosting.md` 与 `docs/launcher-update-ai-runbook.md`。
 
 ## 3.1.4-redawn.1 - 2026-12-09
 

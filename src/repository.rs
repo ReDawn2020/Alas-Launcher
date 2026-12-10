@@ -26,12 +26,24 @@ impl UpdateOutcome {
     }
 }
 
-pub(crate) fn data_dir() -> PathBuf {
-    // 便携优先：可执行文件所在目录下的 `.alas`，让环境、工具、设置与仓库
-    // 全部随 exe 走，不写全局 %LOCALAPPDATA%；仅当取不到 exe 路径时才回退全局目录。
-    std::env::var_os("ALAS_LAUNCHER_DATA_DIR").map(PathBuf::from)
-        .or_else(|| std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.join(".alas"))))
-        .or_else(|| dirs::data_local_dir().map(|p| p.join("AlasLauncher")))
+/// 数据目录在进程内只解析一次：设置页切换「启动目录」后必须重启才生效，
+/// 避免同一个进程里一半模块用旧路径、一半用新路径。
+static DATA_DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+pub(crate) fn data_dir() -> PathBuf { DATA_DIR.get_or_init(resolve_data_dir).clone() }
+
+fn resolve_data_dir() -> PathBuf {
+    // 优先级：显式环境变量 > 设置页安装目录下的 `.alas` > 已有便携安装的 exe/.alas >
+    // 系统数据目录。首次运行、还没选安装目录时不在 exe 旁创建 `.alas`。
+    if let Some(path) = std::env::var_os("ALAS_LAUNCHER_DATA_DIR") { return PathBuf::from(path); }
+    if let Some(root) = saved_portable_root() { return root.join(".alas"); }
+    let exe = std::env::current_exe().ok().and_then(|p| p.parent().map(Path::to_owned));
+    if let Some(dir) = &exe {
+        let legacy = dir.join(".alas");
+        if legacy.is_dir() { return legacy; }
+    }
+    dirs::data_local_dir().map(|p| p.join("AlasLauncher"))
+        .or_else(|| exe.map(|dir| dir.join(".alas")))
         .unwrap_or_else(|| std::env::temp_dir().join("AlasLauncher"))
 }
 
@@ -42,8 +54,8 @@ pub(crate) fn repository_key(root: &Path) -> String {
 fn settings_path(root: &Path) -> PathBuf { data_dir().join("repositories").join(format!("{}.json", repository_key(root))) }
 
 /// IPC 返回值仅包含可展示的仓库地址和分支，绝不返回 HTTP 令牌/密码。
-/// 只回显用户显式保存过的地址；未保存时返回空，绝不把某个目录里已存在
-/// 仓库的 origin 当作“已填写地址”自动填入，保证全新部署从空白引导开始。
+/// 只回显用户显式保存过的地址；未保存时返回构建时的默认仓库（可能为空），
+/// 绝不把某个目录里已存在仓库的 origin 当作“已填写地址”自动填入。
 pub(crate) fn get() -> Result<Repository> {
     let root = crate::setup::azurpilot_repo_dir();
     if let Ok(bytes) = fs::read(settings_path(&root)) {
@@ -51,19 +63,101 @@ pub(crate) fn get() -> Result<Repository> {
         value.url = sanitize_url(&value.url);
         return Ok(value);
     }
+    let fallback = default_repository();
+    if !fallback.url.is_empty() {
+        return Ok(Repository { url: sanitize_url(&fallback.url), branch: fallback.branch });
+    }
     Ok(Repository { url: String::new(), branch: String::new() })
+}
+
+/// 首次启动时使用的默认仓库，构建时经 `AZURPILOT_DEFAULT_REPOSITORY` /
+/// `AZURPILOT_DEFAULT_BRANCH` 指定。与老启动器一致：没有配置过仓库、目录里
+/// 也没有代码时，直接按这个默认值初始化/克隆，而不是先让用户填写设置。
+/// 未指定时保持为空，回到“引导用户填写”的原有行为。
+fn default_repository() -> Repository {
+    let url = option_env!("AZURPILOT_DEFAULT_REPOSITORY").unwrap_or("").trim().to_owned();
+    let branch = option_env!("AZURPILOT_DEFAULT_BRANCH").unwrap_or("master").trim().to_owned();
+    Repository { url, branch }
+}
+
+/// 设置页“启动目录”保存的便携根目录：其下同时放 `.alas`（运行数据/环境/设置）
+/// 和 `Alas`（源码仓库）。文件写在 exe 旁，因为数据目录本身依赖这个设置。
+fn portable_root_file() -> PathBuf {
+    std::env::current_exe().ok().and_then(|path| path.parent().map(|dir| dir.join("portable-root.txt")))
+        .unwrap_or_else(|| PathBuf::from("portable-root.txt"))
+}
+
+fn read_portable_root(file: &Path) -> Option<PathBuf> {
+    let text = fs::read_to_string(file).ok()?;
+    let path = PathBuf::from(text.trim());
+    (path.is_absolute() && path.is_dir()).then_some(path)
+}
+
+fn write_portable_root(file: &Path, path: Option<&Path>) -> Result<Option<PathBuf>> {
+    match path {
+        None => {
+            if let Err(error) = fs::remove_file(file) {
+                if error.kind() != std::io::ErrorKind::NotFound { return Err(error.into()); }
+            }
+            Ok(None)
+        }
+        Some(path) => {
+            if !path.is_absolute() { bail!("请选择本机绝对目录"); }
+            fs::create_dir_all(path)?;
+            fs::create_dir_all(path.join(".alas"))?;
+            let canonical = path.canonicalize()?;
+            let text = canonical.to_string_lossy().trim_start_matches(r"\\?\").to_owned();
+            let parent = crate::fs_util::ensure_parent_dir(file)?;
+            let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
+            use std::io::Write;
+            temporary.write_all(text.as_bytes())?;
+            temporary.as_file().sync_all()?;
+            temporary.persist(file).map_err(|error| error.error)?;
+            Ok(Some(PathBuf::from(text)))
+        }
+    }
+}
+
+pub(crate) fn saved_portable_root() -> Option<PathBuf> { read_portable_root(&portable_root_file()) }
+
+/// 保存或清除“启动目录”。传空路径表示清除，回到 exe 旁的 `.alas` / `Alas`。
+/// 切换目录时把当前设置库与仓库选择复制到新 `.alas`，避免设置丢失。
+pub(crate) fn save_portable_root(path: Option<&Path>) -> Result<Option<PathBuf>> {
+    let current = data_dir();
+    let saved = write_portable_root(&portable_root_file(), path)?;
+    if let Some(root) = &saved {
+        let target = root.join(".alas");
+        if current != target && target.is_dir() {
+            let database = current.join("launcher.db");
+            if database.is_file() && !target.join("launcher.db").exists() {
+                let _ = fs::copy(&database, target.join("launcher.db"));
+            }
+            let repositories = current.join("repositories");
+            if repositories.is_dir() {
+                let _ = fs::create_dir_all(target.join("repositories"));
+                if let Ok(entries) = fs::read_dir(&repositories) {
+                    for entry in entries.flatten() {
+                        let destination = target.join("repositories").join(entry.file_name());
+                        if entry.path().is_file() && !destination.exists() { let _ = fs::copy(entry.path(), destination); }
+                    }
+                }
+            }
+        }
+    }
+    Ok(saved)
 }
 
 pub(crate) fn set(value: Repository) -> Result<Repository> {
     set_at(&crate::setup::azurpilot_repo_dir(), value)
 }
 
-/// 仓库是否已可用：目录里已有 `gui.py`（无论是否 Git），或已保存过可展示的仓库地址。
-/// 用于首页判断是否需要引导用户填写仓库地址与分支。不触发任何网络或 Git 操作。
+/// 仓库是否已可用：目录里已有 `gui.py`，或已经选过安装目录。
+/// 首次运行（没有代码、也没选安装目录）返回 false，界面会先打开设置让用户选安装目录；
+/// 选定之前启动器不会创建 `.alas` / `Alas`。
 pub(crate) fn configured() -> bool {
     let root = crate::setup::azurpilot_repo_dir();
     if root.join("gui.py").is_file() { return true; }
-    get().map(|repository| !repository.url.is_empty()).unwrap_or(false)
+    saved_portable_root().is_some()
 }
 
 fn get_at(root: &Path) -> Result<Repository> {
@@ -188,9 +282,12 @@ pub(crate) fn update(root: &Path, cancel: &AtomicBool, proxy: Option<&str>) -> R
         // 用户名密码（git 写入 origin 时已剥离）丢失，导致认证失败。
         Some(selection) => selection,
         // 与上游 deploy.git 一致：还没在启动器里保存过仓库设置时，沿用 Alas
-        // 自己的 config/deploy.yaml 里 Git.Repository / Git.Branch，这也是老启动器
-        // 唯一读取的更新配置；都没有时才退回 origin 与当前分支。
-        None => deploy_selection(root).unwrap_or_else(|| Repository {
+        // 自己的 config/deploy.yaml 里 Git.Repository / Git.Branch；仍没有时用
+        // 构建时的默认仓库（老启动器的首次部署方案），最后才退回 origin 与当前分支。
+        None => deploy_selection(root).or_else(|| {
+            let fallback = default_repository();
+            (!fallback.url.is_empty()).then_some(fallback)
+        }).unwrap_or_else(|| Repository {
             url: origin(root, &git, cancel).unwrap_or_default(),
             branch: current_branch(root, &git, cancel).unwrap_or_default(),
         }),
@@ -465,6 +562,33 @@ mod tests {
         assert_eq!(text.matches("\r\n").count(), 4);
         assert!(!text.replace("\r\n", "").contains('\n'));
         assert!(text.contains("Branch: main"));
+    }
+    #[test]
+    fn empty_directory_is_cloned_from_the_selected_repository() {
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("source");
+        fs::create_dir(&source).unwrap();
+        cmd(&source, &["init", "-b", "main"]);
+        commit(&source, "one");
+        let local = temp.path().join("local");
+        fs::create_dir(&local).unwrap();
+        let selected = Repository { url: source.to_string_lossy().into_owned(), branch: "main".into() };
+        assert_eq!(update_at(&local, &git(), &selected, &AtomicBool::new(false), None).unwrap(), UpdateOutcome::Updated);
+        assert_eq!(fs::read_to_string(local.join("tracked.txt")).unwrap(), "one");
+    }
+    #[test]
+    fn portable_root_round_trips_creates_data_dir_and_rejects_relative_paths() {
+        let temp = tempfile::tempdir().unwrap();
+        let file = temp.path().join("portable-root.txt");
+        let target = temp.path().join("portable");
+        fs::create_dir_all(&target).unwrap();
+        assert!(write_portable_root(&file, Some(Path::new("relative-dir"))).is_err());
+        let saved = write_portable_root(&file, Some(&target)).unwrap().unwrap();
+        assert!(saved.is_absolute());
+        assert!(target.join(".alas").is_dir());
+        assert_eq!(read_portable_root(&file).unwrap(), saved);
+        write_portable_root(&file, None).unwrap();
+        assert!(read_portable_root(&file).is_none());
     }
     #[test]
     fn deploy_config_selection_matches_the_upstream_updater() {

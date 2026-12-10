@@ -49,6 +49,7 @@ mod components;
 /// 后端崩溃报告：退出码人话映射与日志详情提取。
 mod crash_report;
 /// 首次部署、组件更新与后端配置。
+mod self_update;
 mod setup;
 /// 锁定版本的 uv 引导与独立项目环境。
 mod uv_runtime;
