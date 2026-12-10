@@ -7,6 +7,8 @@ description = "Manage the service, deployment, updates and settings from the loc
 commands.allow = [
   "launcher_start", "launcher_deploy", "launcher_stop", "launcher_repair",
   "repository_get", "repository_set", "launcher_open_webui",
+  "repository_directory_get", "repository_directory_set", "repository_directory_pick",
+  "launcher_update_check", "launcher_update_apply",
   "launcher_cancel_and_exit", "launcher_cancel", "launcher_back", "settings_set",
   "pick_background_file", "download_log_archive", "prompt_log_archive_path",
 ]
