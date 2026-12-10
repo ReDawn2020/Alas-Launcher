@@ -20,7 +20,7 @@
 ALASLauncher.exe --repo-dir C:\path\to\Alas
 ```
 
-也支持 `ALAS_REPO_DIR` / `AZURPILOT_REPO_DIR`，需要指定已有 Python 时可用 `ALAS_PYTHON`。也可以在设置页的「安装目录」里浏览指定一个文件夹（其中放 `.alas` 运行数据和 `Alas` 源码；浏览选中即自动保存，重启启动器生效；设置保存在注册表/用户配置目录，不会在 exe 旁生成文件；命令行参数与上述环境变量优先）。源码开发运行时会识别相邻的 `Alas` 目录。
+也支持 `ALAS_REPO_DIR` / `AZURPILOT_REPO_DIR`，需要指定已有 Python 时可用 `ALAS_PYTHON`。也可以在设置页的「安装目录」里浏览指定一个文件夹（其中放 `.alas` 运行数据和 `Alas` 源码；浏览选中即自动保存，关闭设置窗口后自动重启生效；设置保存在注册表/用户配置目录，不会在 exe 旁生成文件；命令行参数与上述环境变量优先）。源码开发运行时会识别相邻的 `Alas` 目录。
 
 “代码仓库”设置默认读取本地 origin 和当前分支；若还没在启动器里保存过设置，第一次启动会使用构建时写入的默认仓库（`AZURPILOT_DEFAULT_REPOSITORY` / `AZURPILOT_DEFAULT_BRANCH`）直接克隆，没有默认值时才引导填写；已有仓库则沿用其 `config/deploy.yaml` 的 `Git.Repository` / `Git.Branch`（与老启动器一致）。保存会同时写入 `config/deploy.yaml` 的这两行（其余配置不动），下次启动才拉取代码。更新沿用上游 `deploy.git` 的语义：把仓库跟踪的文件强制对齐到所选分支（等价 `reset --hard`），你额外放进仓库的未跟踪文件不会被清理，启动器也不改写 origin；未提交的跟踪文件修改和本地提交会被丢弃。每次启动若仓库更新到了新提交，启动器会删除本地前端构建产物并完整重建一次。不要把登录令牌嵌入仓库地址；私有仓库请使用 Git 凭据管理或 SSH。
 

@@ -119,9 +119,12 @@ fn check_and_apply(app: &tauri::AppHandle, allow_exit: &Arc<AtomicBool>, source:
     let notes = if manifest.notes.trim().is_empty() { String::new() } else { format!("\n\n{}", manifest.notes.trim()) };
     let confirmed = app
         .dialog()
-        .message(format!("发现启动器新版本 {}（当前 {}）。\n\n是否立即更新并重启启动器？{}", manifest.version, current, notes))
+        .message(format!(
+            "发现启动器新版本 {}（当前 {}）。\n\n点击「确定」立即下载更新，安装完成后会自动重启启动器，无需再手动选择。{}",
+            manifest.version, current, notes
+        ))
         .title("启动器更新")
-        .buttons(MessageDialogButtons::YesNo)
+        .buttons(MessageDialogButtons::OkCancel)
         .blocking_show();
     if !confirmed {
         info!("Launcher self-update declined by user");

@@ -60,8 +60,6 @@ const keys = [
   "settings_repository_dir_clear",
   "settings_repository_dir_existing",
   "settings_repository_dir_new",
-  "settings_repository_dir_restart",
-  "settings_repository_dir_restarting",
   "settings_repository_dir_pending",
   "settings_repository_dir_effective",
   "settings_group_launcher_update",

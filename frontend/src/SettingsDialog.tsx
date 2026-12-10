@@ -114,8 +114,6 @@ export function SettingsDialog({
   repositoryDirClearLabel,
   repositoryDirExistingLabel,
   repositoryDirNewLabel,
-  repositoryDirRestartLabel,
-  repositoryDirRestartingLabel,
   repositoryDirPendingLabel,
   repositoryDirEffectiveLabel,
   updateGroupLabel,
@@ -174,8 +172,6 @@ export function SettingsDialog({
   repositoryDirClearLabel: string;
   repositoryDirExistingLabel: string;
   repositoryDirNewLabel: string;
-  repositoryDirRestartLabel: string;
-  repositoryDirRestartingLabel: string;
   repositoryDirPendingLabel: string;
   repositoryDirEffectiveLabel: string;
   updateGroupLabel: string;
@@ -223,7 +219,7 @@ export function SettingsDialog({
   const [repositoryDirectory, setRepositoryDirectory] = useState<RepositoryDirectory | null>(null);
   const [repositoryDirectoryDraft, setRepositoryDirectoryDraft] = useState("");
   const [repositoryDirectorySaved, setRepositoryDirectorySaved] = useState(false);
-  const [restarting, setRestarting] = useState(false);
+  const [restartPending, setRestartPending] = useState(false);
   const [setupOpen, setSetupOpen] = useState(defaultSetupOpen);
   const [updateInfo, setUpdateInfo] = useState<UpdateStatus | null>(null);
   const [updateBusy, setUpdateBusy] = useState(false);
@@ -246,8 +242,6 @@ export function SettingsDialog({
         if (!disposed && value) {
           setRepositoryDirectory(value);
           setRepositoryDirectoryDraft(value.saved);
-          // 还没保存过安装目录时默认展开“安装目录与代码仓库”，选好后平时保持折叠。
-          if (!value.saved) setSetupOpen(true);
         }
       })
       .catch((error) => { if (!disposed) setError(String(error)); });
@@ -327,6 +321,8 @@ export function SettingsDialog({
       setRepositoryDirectory(saved);
       setRepositoryDirectoryDraft(saved.saved);
       setRepositoryDirectorySaved(true);
+      // 安装目录在本次进程里还没生效：关闭整个设置窗口时自动重启。
+      setRestartPending(!saved.applied);
     } catch (error) { setError(String(error)); }
     finally { savingRef.current = false; setSaving(false); }
   };
@@ -345,16 +341,19 @@ export function SettingsDialog({
         setRepositoryDirectory(saved);
         setRepositoryDirectoryDraft(saved.saved);
         setRepositoryDirectorySaved(true);
+        setRestartPending(!saved.applied);
       }
     } catch (error) { setError(String(error)); }
     finally { savingRef.current = false; setSaving(false); }
   };
-  const restartLauncher = async () => {
-    if (savingRef.current || restarting) return;
-    setError("");
-    setRestarting(true);
-    try { await command("launcher_restart"); }
-    catch (error) { setError(String(error)); setRestarting(false); }
+  // 关闭整个设置窗口：有尚未生效的安装目录改动时自动重启，不再让用户手动选择。
+  const closeSettings = () => {
+    if (restartPending) {
+      setRestartPending(false);
+      // 重启会退出当前进程，等待失败也只记录，不影响关闭窗口。
+      void command("launcher_restart").catch(() => {});
+    }
+    onClose();
   };
   const fillLabel = (template: string, params: Record<string, string>) =>
     template.replace(/%\{(\w+)\}/g, (_, name: string) => params[name] ?? `%{${name}}`);
@@ -388,7 +387,7 @@ export function SettingsDialog({
       modalType="alert"
       aria-labelledby="settings-title"
       onOpenChange={(_event, data) => {
-        if (!data.open) onClose();
+        if (!data.open) closeSettings();
       }}
     >
       <DialogSurface className={styles.dialog} aria-labelledby="settings-title">
@@ -445,12 +444,7 @@ export function SettingsDialog({
                         </Button>
                         {repositoryDirectorySaved && repositoryDirectory.applied && <span role="status">{repositoryDirSavedLabel}</span>}
                         {repositoryDirectory.saved !== "" && !repositoryDirectory.applied && (
-                          <>
-                            <span role="status">{fillLabel(repositoryDirPendingLabel, { path: repositoryDirectory.saved })}</span>
-                            <Button type="button" size="small" disabled={saving || restarting} onClick={() => void restartLauncher()}>
-                              {restarting ? repositoryDirRestartingLabel : repositoryDirRestartLabel}
-                            </Button>
-                          </>
+                          <span role="status">{fillLabel(repositoryDirPendingLabel, { path: repositoryDirectory.saved })}</span>
                         )}
                         <Button type="button" size="small" disabled={saving || !repositoryDirectoryChanged}
                           onClick={() => void saveRepositoryDirectory()}>
@@ -658,7 +652,7 @@ export function SettingsDialog({
             )}
           </DialogContent>
           <DialogActions>
-            <Button appearance="primary" onClick={onClose}>
+            <Button appearance="primary" onClick={closeSettings}>
               {closeLabel}
             </Button>
           </DialogActions>

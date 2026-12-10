@@ -250,6 +250,36 @@ describe("repository settings", () => {
   });
 });
 
+describe("install directory", () => {
+  it("keeps the install and repository group collapsed by default", async () => {
+    bridge.command.mockImplementation(async (name: string) => {
+      if (name === "repository_directory_get")
+        return { saved: "C:\\ALAS", resolved: "C:\\ALAS\\Alas", dataDir: "C:\\ALAS\\.alas", warning: null, applied: true, detected: null };
+      return defaultCommand(name);
+    });
+    await mount();
+    fireEvent.click(screen.getByRole("button", { name: "Settings" }));
+    const toggle = await screen.findByRole("button", { name: "Install directory & repository" });
+    expect(toggle.getAttribute("aria-expanded")).toBe("false");
+    expect(screen.queryByRole("textbox", { name: "Repository URL" })).toBeNull();
+  });
+  it("restarts the launcher after closing settings when the install directory is not applied", async () => {
+    bridge.command.mockImplementation(async (name: string) => {
+      if (name === "repository_directory_pick") return "D:\\ALAS";
+      if (name === "repository_directory_set")
+        return { saved: "D:\\ALAS", resolved: "C:\\ALAS\\Alas", dataDir: "C:\\ALAS\\.alas", warning: null, applied: false, detected: null };
+      return defaultCommand(name);
+    });
+    await mount();
+    await openSettings();
+    fireEvent.click(screen.getByRole("button", { name: "Browse…" }));
+    expect(await screen.findByText(/closing settings/i)).toBeTruthy();
+    const dialog = screen.getByRole("alertdialog");
+    fireEvent.click(within(dialog).getByRole("button", { name: "Close" }));
+    await waitFor(() => expect(bridge.command).toHaveBeenCalledWith("launcher_restart"));
+  });
+});
+
 describe("static background", () => {
   const enableNativeAssets = () => {
     bridge.native = true;
