@@ -1,4 +1,4 @@
-# 发布一个 ALAS++ 启动器更新：构建 -> 校验 -> 创建 Gitea Release -> 更新清单 -> 验收
+﻿# 发布一个 ALAS++ 启动器更新：构建 -> 校验 -> 创建 Gitea Release -> 更新清单 -> 验收
 #
 # 用法（PowerShell 5.1+）：
 #   $env:GITEA_TOKEN = '<write:repository token>'
