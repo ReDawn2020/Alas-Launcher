@@ -2,6 +2,8 @@
 
 这是在 64 位 ARM Linux 上构建并运行 Alas / ReDawnUI 的工程，通过浏览器访问，无需桌面窗口。当前版本面向 **Python 3.14、uv.lock 和 ONNX Runtime** 后端。交付物是构建源码包；尚未构建或导出镜像。
 
+首次构建、资源边界与排错见 [构建说明](BUILD.md)。归档内的 `verification/README.md` 索引本次重跑测试和历史证据；`VALIDATION.md` 保留上一轮验证记录，其中的测试耗时不能当作本次结果。
+
 后端仓库必须包含 `gui.py`、`module/api/app.py`、`pyproject.toml`、`uv.lock`、ReDawnUI `frontend/package-lock.json` 及原有五套 ONNX OCR 模型。请填写自己的后端仓库地址与实际分支，不能填写桌面启动器仓库。旧版只有 `requirements.txt` 的后端会明确停止准备，不会自动转换或修改其依赖文件。
 
 ## 首次使用
@@ -32,7 +34,7 @@ docker compose logs -f alas
 
 默认浏览器访问 `http://127.0.0.1:22267`。从其他电脑访问时，将 `ALAS_BIND_ADDRESS` 改为 ARM 主机的局域网 IP 或 `0.0.0.0`，设置密码并执行 `docker compose up -d --force-recreate`，再访问 `http://ARM主机IP:22267`。
 
-镜像构建需要下载 Python/Node 基础镜像和 Debian 软件包；首次启动还会下载后端、同步 Python 依赖并构建前端。日志出现五模型探针成功与“准备完成，启动 ReDawnUI”后，使用 `docker compose ps` 查看健康状态。健康检查提供 20 分钟启动宽限，下载较慢时应结合日志判断进度。
+镜像构建需要下载 Python/Node 基础镜像、Debian 软件包和固定摘要的 uv wheel；首次启动还会下载后端、同步 Python 依赖并构建前端。日志出现五模型探针成功与“准备完成，启动 ReDawnUI”后，使用 `docker compose ps` 查看健康状态。Dockerfile 的 20 分钟是健康检查启动宽限，不是构建/启动时长保证，也不证明 `starting` 期间没有错误；进度和失败原因以日志为准。镜像体积、最低磁盘/内存和首次准备耗时尚无本机实测。
 
 密码通过子进程环境传给 ASGI 工厂，读取后从后端环境移除，不会自动拼到进程命令行。未设置环境密码时，沿用后端部署配置中的密码。显式传入 `--key`（包括显式空值）优先于环境密码；`--run 实例名` 可选择启动实例。高级部署可另加只读 secret 挂载和 `ALAS_WEBUI_PASSWORD_FILE` 环境变量，内容在 bootstrap 中读取，优先于 `ALAS_WEBUI_PASSWORD`；默认 Compose 未配置该挂载。
 
@@ -85,7 +87,7 @@ docker compose logs -f alas
 | `data/cache/` | uv、npm 下载缓存 |
 | `data/home/` | 容器工具用户目录及 ADB 密钥等 |
 
-默认将 `./data` 绑定到 `/data`。停止、删除、重建容器不会清空该目录。迁移设备前先 `docker compose down`，备份完整数据与 `.env`，再在目标 Linux ARM64 主机恢复。每个实例使用独立的数据目录和端口，不同时共享数据卷。容器运行时不要从外部修改仓库。
+默认将 `./data` 绑定到 `/data`。停止、删除、重建容器不会清空该目录。迁移设备前先 `docker compose down`，备份完整数据与 `.env`，再在目标 Linux ARM64 主机恢复。数据卷权限须适合目标机的容器身份、用户命名空间和挂载方式，入口不自动 chown，也没有要求将全部文件递归改为 root。每个实例使用独立的数据目录和端口，不同时共享数据卷。容器运行时不要从外部修改仓库。
 
 迁移配置时只复制自己的实例配置及必要的部署设置到 `data/repository/config/`，不要复制 Windows `.venv`、`toolkit` 或旧解释器。主进程及 Python 3.14 forkserver/spawn 重载的任务子进程均会安装内存适配，使用容器原生 Git/ADB/Python 路径，不将这些覆盖值写入部署文件。保留数据卷中的原配置与旧环境有助于恢复，但旧环境不会因停止或准备失败自动删除。
 
@@ -107,10 +109,10 @@ docker compose exec alas adb devices
 ## 运行环境与当前验证边界
 
 - 镜像使用 `python:3.14.9-slim-bookworm`、Node 24 和固定 SHA-256 引导的 uv 0.13.5，限制目标 `linux/arm64`。依赖以所选后端的 `pyproject.toml`/`uv.lock` 为准。
-- 当前审计后端要求 `>=3.14.6,<3.14.14`。Linux aarch64 普通 GIL CPython 3.14 的 90 个运行依赖中，87 个有匹配 wheel，3 个使用已下载并核对锁摘要的纯 Python sdist。该结论是静态发行包审计，不是成功安装记录。
+- 历史静态审计所针对的后端要求 `>=3.14.6,<3.14.14`。Linux aarch64 普通 GIL CPython 3.14 的 90 个运行依赖中，87 个有匹配 wheel，3 个使用已下载并核对锁摘要的纯 Python sdist。该结论是对应项目/锁的静态发行包审计，不是成功安装记录。本次检查发现当前后端项目与锁使用 CRLF，原始 SHA-256 不同；仅将 CRLF 标准化为 LF 后与历史审计输入摘要一致。标准化只在校验内存中进行，未改后端文件；详细摘要见新离线报告。
 - 后端有意 override `uiautomator2` 的 `packaging~=20.3` 为 `24.2`，因此不把普通 `pip check` 的这条已知元数据差异当作无差别失败门槛；实际 `uv sync --locked`、导入与模型推理仍必须通过。
 - 五模型文件与原字典的名称、epoch、字典摘要、输出类别数已只读核对；实际 ARM64 推理由目标机启动探针执行，当前尚未完成。完整 OpenCV 所需图形共享库保留；ELF 外部共享库闭包尚未验证。
-- 当前 Windows 宿主没有可用 Docker Engine/WSL/Linux ARM64 运行环境，未完成真实镜像构建、容器 HTTP、ARM64 OCR 或游戏任务。自动测试与目标机验收细节见 [验证记录](VALIDATION.md)。
+- 当前 Windows 检查未找到可用 Docker 命令，`wsl --status` 未成功（离线检查记录的原始退出码为 50）；没有执行真实镜像构建、`docker compose config`、容器 HTTP、Linux ARM64 依赖安装、实际模型推理或游戏任务。本次重跑结果见归档内 `verification/README.md`，历史结果见 [验证记录](VALIDATION.md)。本轮未安装系统 Docker/WSL/QEMU。
 
 目标机启动后执行：
 
@@ -132,6 +134,7 @@ docker image save alas-redawnui:linux-arm64 | gzip > alas-redawnui-linux-arm64-i
 
 ## 工程文件
 
+- [构筑说明](BUILD.md)：目标机要求、构筑/离线构筑、验收清单与排错。
 - [Dockerfile](Dockerfile)：Python/Node/uv 与系统运行库镜像。
 - [Compose](compose.yaml) / [环境配置示例](.env.example)：仓库、端口及持久化。
 - [启动入口](container.py)：快进更新、locked sync、私有前端、密码与数据卷锁。

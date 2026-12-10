@@ -8,13 +8,21 @@ permissions:
 
 jobs:
   build:
-    name: Build (${{ matrix.os }})
+    name: Build (${{ matrix.target }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-22.04, macos-latest, windows-latest, windows-11-arm]
+        include:
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+          - os: macos-15
+            target: aarch64-apple-darwin
+          - os: ubuntu-22.04-arm
+            target: aarch64-unknown-linux-gnu
+          - os: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
     steps:
       - name: Register log masks
         shell: bash
@@ -44,19 +52,31 @@ jobs:
         run: |
           set -o pipefail
           { sudo apt-get update; sudo apt-get install -y --no-install-recommends build-essential pkg-config libwebkit2gtk-4.1-dev libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev; } 2>&1 | bash tools/ci/redact-urls.sh
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
       - name: Install Rust
-        run: rustup toolchain install stable --profile minimal
+        shell: bash
+        run: |
+          set -o pipefail
+          rustup toolchain install stable --profile minimal --target ${{ matrix.target }} 2>&1 | bash tools/ci/redact-urls.sh
+          rustup default stable
       - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
       - name: Build launcher
         shell: bash
         run: |
           set -o pipefail
-          cargo build --locked --release --features custom-protocol 2>&1 | bash tools/ci/redact-urls.sh
-      - name: Upload portable binary
+          cargo build --locked --release --features custom-protocol --bin ALASLauncher --target ${{ matrix.target }} 2>&1 | bash tools/ci/redact-urls.sh
+      - name: Package and verify launcher
+        shell: bash
+        run: |
+          set -o pipefail
+          python tools/package_launcher.py --target ${{ matrix.target }} --output-dir dist/launchers 2>&1 | bash tools/ci/redact-urls.sh
+      - name: Upload portable package
         uses: actions/upload-artifact@v4
         with:
-          name: alas-launcher-${{ runner.os }}-${{ runner.arch }}
-          path: |
-            target/release/azurpilot.exe
-            target/release/azurpilot
+          name: alas-launcher-${{ matrix.target }}
+          path: dist/launchers/*
           if-no-files-found: error
