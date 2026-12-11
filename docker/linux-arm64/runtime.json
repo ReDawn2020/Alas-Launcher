@@ -1,5 +1,6 @@
 {
   "schema": 2,
+  "platforms": ["linux/arm64", "linux/amd64"],
   "python_image": "python:3.14.9-slim-bookworm",
   "python": "3.14.9",
   "uv": "0.13.5",

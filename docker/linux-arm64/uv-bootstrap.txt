@@ -1,2 +1,6 @@
-# Official Linux ARM64 uv wheel, pinned with the same digest as the launcher.
-uv==0.13.5 --hash=sha256:2386c2dc9b59fc1d39b1c500e4319d71d3268232eb3b38e29cd6775d6269e8d4
+# Official Linux wheels, selected by the target interpreter (not the build host).
+# PyPI metadata: https://pypi.org/pypi/uv/0.13.5/json
+# Explicit URLs pin the artifact as well as its SHA-256. In particular, modern
+# pip prefers the additional manylinux_2_28 ARM wheel over the older combined tag.
+uv @ https://files.pythonhosted.org/packages/e8/2e/5bf9acf9d11fb790420e258a875e13bba36bc890858350642aca185efe0e/uv-0.13.5-py3-none-manylinux_2_17_aarch64.manylinux2014_aarch64.musllinux_1_1_aarch64.whl ; sys_platform == 'linux' and platform_machine == 'aarch64' --hash=sha256:2386c2dc9b59fc1d39b1c500e4319d71d3268232eb3b38e29cd6775d6269e8d4
+uv @ https://files.pythonhosted.org/packages/3a/ad/3c2a81d66d1839063662e5b6c0002ec31f8ee987dbc5295747627ca6160a/uv-0.13.5-py3-none-manylinux_2_17_x86_64.manylinux2014_x86_64.whl ; sys_platform == 'linux' and platform_machine == 'x86_64' --hash=sha256:fa8d26e08e34c29c0c4e820cf3181757086d547240b4f4d31ff1d8bd810ca946

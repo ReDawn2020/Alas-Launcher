@@ -53,11 +53,44 @@ def git(root, *args):
         raise BootstrapError("Git 执行失败或超时；现有代码已保留") from None
 
 
-def git_text(root, *args):
+def git_output(root, *args):
     result = git(root, *args)
     if result.returncode:
         raise BootstrapError("无法读取或更新 Git 状态；现有文件已保留")
-    return result.stdout.decode("utf-8", "replace").strip()
+    return result.stdout
+
+
+def git_text(root, *args):
+    return git_output(root, *args).decode("utf-8", "replace").strip()
+
+
+def git_paths(root, *args):
+    # NUL separation preserves filenames containing tabs, newlines or non-UTF-8 bytes.
+    return set(filter(None, git_output(root, *args).split(b"\0")))
+
+
+def check_untracked_paths(root, target_paths):
+    # Do not add --exclude-standard: ignored files need the same protection.
+    untracked = git_paths(root, "ls-files", "--others", "-z")
+    ignore_case = git(root, "config", "--bool", "core.ignorecase").stdout.strip() == b"true"
+
+    def key(path):
+        path = path.rstrip(b"/")
+        return os.fsencode(os.fsdecode(path).casefold()) if ignore_case else path
+
+    target = {key(path) for path in target_paths}
+    parents = set()
+    for path in target:
+        parts = path.split(b"/")
+        parents.update(b"/".join(parts[:index]) for index in range(1, len(parts)))
+    for path in sorted(untracked):
+        candidate = key(path)
+        parts = candidate.split(b"/")
+        if (candidate in target or candidate in parents
+                or any(b"/".join(parts[:index]) in target for index in range(1, len(parts)))):
+            raise BootstrapError("未跟踪或忽略路径与所选分支冲突：" + repr(os.fsdecode(path))
+                                 + "；现有工作区未改动，请先备份并移开冲突路径")
+    return untracked
 
 
 def validate_selection(url, branch):
@@ -89,7 +122,7 @@ def validate_selection(url, branch):
 
 
 def update_repository(root, state, url, branch, auto_update=True):
-    """Clone an empty destination or fast-forward a clean attached worktree."""
+    """Fetch and align tracked files; never clean or overwrite untracked paths."""
     root, state = Path(root), Path(state)
     state.mkdir(parents=True, exist_ok=True)
     root.parent.mkdir(parents=True, exist_ok=True)
@@ -109,38 +142,41 @@ def update_repository(root, state, url, branch, auto_update=True):
         return "disabled"
     if not (root / ".git").exists():
         return "not-git"
-    status = git_text(root, "status", "--porcelain=v1", "--untracked-files=all")
-    if status:
-        return "dirty"
     attached = git(root, "symbolic-ref", "--quiet", "--short", "HEAD")
-    if attached.returncode:
-        return "detached"
-    current = attached.stdout.decode().strip()
+    current = attached.stdout.decode("utf-8", "replace").strip() if attached.returncode == 0 else ""
     if not url:
         url = git_text(root, "remote", "get-url", "origin")
     if not branch:
         branch = current
     validate_selection(url, branch)
     initial = git_text(root, "rev-parse", "HEAD")
-    fetched = git(root, "-c", "fetch.recurseSubmodules=false", "fetch", "--no-tags",
-                  "--no-recurse-submodules", "--", url, branch)
+    status_args = ("status", "--porcelain=v1", "--untracked-files=all", "--ignored=matching", "-z")
+    status = git_output(root, *status_args)
+    diff_args = ("diff", "--binary", "--no-ext-diff", "--no-textconv", "HEAD", "--")
+    tracked_changes = git_output(root, *diff_args)
+    try:
+        fetched = git(root, "-c", "fetch.recurseSubmodules=false", "fetch", "--no-tags",
+                      "--no-recurse-submodules", "--", url, branch)
+    except BootstrapError:
+        return "offline"
     if fetched.returncode:
         return "offline"
-    if (git_text(root, "status", "--porcelain=v1", "--untracked-files=all")
-            or git_text(root, "rev-parse", "HEAD") != initial):
-        return "dirty"
     target = git_text(root, "rev-parse", "FETCH_HEAD")
-    if git(root, "merge-base", "--is-ancestor", "HEAD", "FETCH_HEAD").returncode:
-        return "diverged"
-    if current != branch:
-        ref = "refs/heads/" + branch
-        if git(root, "show-ref", "--verify", "--quiet", ref).returncode == 0:
-            if git(root, "merge-base", "--is-ancestor", ref, "FETCH_HEAD").returncode:
-                return "diverged"
-            git_text(root, "checkout", "--no-overwrite-ignore", branch)
-        else:
-            git_text(root, "checkout", "--no-overwrite-ignore", "-b", branch, "FETCH_HEAD")
-    git_text(root, "merge", "--ff-only", "--no-edit", "FETCH_HEAD")
+    target_paths = git_paths(root, "ls-tree", "-r", "--name-only", "-z", "FETCH_HEAD")
+    gui_entry = git_output(root, "ls-tree", "-z", "FETCH_HEAD", "--", "gui.py")
+    if b"gui.py" not in target_paths or gui_entry.split(b" ", 1)[0] not in (b"100644", b"100755"):
+        raise BootstrapError("所选分支没有可用的 gui.py；现有工作区未改动")
+    untracked = check_untracked_paths(root, target_paths)
+    # A fetch can take minutes. Refuse to discard edits made while it was running.
+    latest_branch = git(root, "symbolic-ref", "--quiet", "--short", "HEAD")
+    latest = latest_branch.stdout.decode("utf-8", "replace").strip() if latest_branch.returncode == 0 else ""
+    if (git_text(root, "rev-parse", "HEAD") != initial or latest != current
+            or git_output(root, *status_args) != status
+            or git_output(root, *diff_args) != tracked_changes
+            or git_paths(root, "ls-files", "--others", "-z") != untracked):
+        raise BootstrapError("更新期间工作区发生变化；未强制对齐，请停止外部修改后重试")
+    # Match deploy.git without changing origin or removing user-owned files.
+    git_text(root, "checkout", "-f", "-B", branch, "FETCH_HEAD")
     return "current" if initial == target and current == branch else "updated"
 
 
@@ -306,9 +342,8 @@ def main(arguments=None):
             outcome = update_repository(root, state, os.environ.get("ALAS_REPO_URL", "").strip(),
                                         os.environ.get("ALAS_REPO_BRANCH", "").strip(),
                                         boolean(os.environ.get("ALAS_AUTO_UPDATE", "true")))
-            messages = {"cloned": "仓库首次克隆完成", "updated": "仓库已安全快进更新", "current": "仓库已是最新版本",
-                        "dirty": "存在本地修改，跳过更新并保留现有文件", "diverged": "本地与远端分叉，跳过更新",
-                        "detached": "游离提交状态，跳过更新", "disabled": "启动更新已关闭",
+            messages = {"cloned": "仓库首次克隆完成", "updated": "仓库跟踪文件已对齐到所选分支",
+                        "current": "仓库已对齐到所选分支的最新提交", "disabled": "启动更新已关闭",
                         "not-git": "使用已有非 Git 源码，不自动更新", "offline": "远端暂不可用，继续使用已有代码"}
             log(messages[outcome])
             if not (root / "gui.py").is_file():

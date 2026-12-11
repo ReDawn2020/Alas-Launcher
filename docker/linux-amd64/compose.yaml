@@ -1,0 +1,28 @@
+name: alas-redawnui
+services:
+  alas:
+    image: alas-redawnui:linux-amd64
+    platform: linux/amd64
+    build:
+      # Use the same Dockerfile and runtime adapters for both architectures.
+      context: ../linux-arm64
+      dockerfile: Dockerfile
+    # Each instance needs its own /data; never share a live repository volume.
+    volumes:
+      - ./data:/data
+    ports:
+      - "${ALAS_BIND_ADDRESS:-127.0.0.1}:${ALAS_PORT:-22267}:22267"
+    environment:
+      ALAS_REPO_URL: "${ALAS_REPO_URL:-}"
+      ALAS_REPO_BRANCH: "${ALAS_REPO_BRANCH:-}"
+      ALAS_AUTO_UPDATE: "${ALAS_AUTO_UPDATE:-true}"
+      ALAS_WEBUI_PASSWORD: "${ALAS_WEBUI_PASSWORD:-}"
+      TZ: "${TZ:-Asia/Shanghai}"
+    restart: unless-stopped
+    stop_grace_period: 60s
+    shm_size: 256mb
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: "3"

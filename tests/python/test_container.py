@@ -96,11 +96,39 @@ class RepositoryUpdateTests(TemporaryTestCase):
         return revision
 
     def snapshot(self):
+        files = {}
+        for directory, directories, names in os.walk(self.repository, followlinks=False):
+            if Path(directory) == self.repository:
+                directories[:] = [name for name in directories if name != ".git"]
+            for name in directories + names:
+                path = Path(directory) / name
+                relative = path.relative_to(self.repository).as_posix()
+                if path.is_symlink():
+                    files[relative] = ("symlink", os.readlink(path))
+                elif path.is_file():
+                    files[relative] = ("file", path.read_bytes())
+                else:
+                    files[relative] = ("directory", None)
         return (
             self.git(self.repository, "rev-parse", "HEAD"),
-            self.git(self.repository, "status", "--porcelain=v1", "--untracked-files=all"),
+            self.git(self.repository, "branch", "--show-current"),
+            self.git(self.repository, "status", "--porcelain=v1", "--untracked-files=all", "--ignored=matching"),
+            self.git(self.repository, "diff", "--cached", "--binary", "--no-ext-diff"),
             (self.repository / ".git" / "config").read_bytes(),
+            files,
         )
+
+    def symlink(self, path, target, directory=False):
+        try:
+            path.symlink_to(target, target_is_directory=directory)
+        except (OSError, NotImplementedError) as exc:
+            self.skipTest("This host cannot create symlinks: " + str(exc))
+
+    def assert_conflict_preserves_checkout(self):
+        before = self.snapshot()
+        with self.assertRaisesRegex(container.BootstrapError, "未跟踪或忽略路径.*冲突"):
+            self.update()
+        self.assertEqual(self.snapshot(), before)
 
     def test_first_clone_accepts_an_existing_empty_destination(self):
         self.repository.mkdir(parents=True)
@@ -142,47 +170,72 @@ class RepositoryUpdateTests(TemporaryTestCase):
         self.assertEqual(self.git(self.repository, "remote", "get-url", "origin"), str(self.remote))
         self.assertEqual(self.update(url=str(alternate)), "current")
 
-    def test_tracked_local_changes_skip_update_without_overwriting(self):
+    def test_tracked_local_changes_are_overwritten_and_origin_is_preserved(self):
         self.clone()
-        self.publish(relative="tracked.txt", content="remote tracked change\n")
+        expected = self.publish(relative="tracked.txt", content="remote tracked change\n")
         local = self.write(self.repository, "tracked.txt", "my unfinished changes\n")
-        before = self.snapshot()
-        self.assertEqual(self.update(), "dirty")
-        self.assertEqual(self.snapshot(), before)
-        self.assertEqual(local.read_text(encoding="utf-8"), "my unfinished changes\n")
+        self.git(self.repository, "add", "tracked.txt")
+        self.write(self.repository, "tracked.txt", "unstaged changes after staging\n")
+        added = self.write(self.repository, "staged-only.txt", "new staged file\n")
+        self.git(self.repository, "add", "staged-only.txt")
+        before_config = (self.repository / ".git" / "config").read_bytes()
+        self.assertEqual(self.update(), "updated")
+        self.assertEqual(self.git(self.repository, "rev-parse", "HEAD"), expected)
+        self.assertEqual(local.read_text(encoding="utf-8"), "remote tracked change\n")
+        self.assertFalse(added.exists())
+        self.assertEqual(self.git(self.repository, "status", "--porcelain"), "")
+        self.assertEqual((self.repository / ".git" / "config").read_bytes(), before_config)
 
-    def test_untracked_local_changes_skip_update_without_deleting(self):
-        self.clone()
+    def test_current_commit_still_restores_modified_and_deleted_tracked_files(self):
+        revision = self.clone()
+        self.write(self.repository, "tracked.txt", "local tracked change\n")
+        (self.repository / "gui.py").unlink()
+        self.assertEqual(self.update(), "current")
+        self.assertEqual(self.git(self.repository, "rev-parse", "HEAD"), revision)
+        self.assertEqual((self.repository / "tracked.txt").read_text(encoding="utf-8"), "initial\n")
+        self.assertTrue((self.repository / "gui.py").is_file())
+
+    def test_untracked_and_ignored_files_are_preserved_while_updating(self):
+        self.write(self.seed, ".gitignore", "cache/\n")
         self.publish()
-        local = self.write(self.repository, "personal/new.txt", "untracked work\n")
-        before = self.snapshot()
-        self.assertEqual(self.update(), "dirty")
-        self.assertEqual(self.snapshot(), before)
-        self.assertEqual(local.read_text(encoding="utf-8"), "untracked work\n")
-        self.assertFalse((self.repository / "incoming.txt").exists())
+        self.clone()
+        expected = self.publish(relative="tracked.txt", content="remote tracked change\n")
+        personal = self.write(self.repository, "personal/new.txt", "untracked work\n")
+        ignored = self.write(self.repository, "cache/download.bin", "ignored data\n")
+        self.assertEqual(self.update(), "updated")
+        self.assertEqual(self.git(self.repository, "rev-parse", "HEAD"), expected)
+        self.assertEqual(personal.read_text(encoding="utf-8"), "untracked work\n")
+        self.assertEqual(ignored.read_text(encoding="utf-8"), "ignored data\n")
+        self.assertTrue((self.repository / "incoming.txt").is_file())
 
-    def test_diverged_history_preserves_local_commits(self):
+    def test_diverged_history_is_aligned_to_selected_remote_branch(self):
         self.clone()
         self.write(self.repository, "local.txt", "committed local work\n")
         self.commit(self.repository, "local development")
-        self.publish()
-        before = self.snapshot()
-        self.assertEqual(self.update(), "diverged")
-        self.assertEqual(self.snapshot(), before)
-        self.assertTrue((self.repository / "local.txt").is_file())
-        self.assertFalse((self.repository / "incoming.txt").exists())
+        personal = self.write(self.repository, "personal.txt", "untracked personal work\n")
+        expected = self.publish()
+        self.assertEqual(self.update(), "updated")
+        self.assertEqual(self.git(self.repository, "rev-parse", "HEAD"), expected)
+        self.assertFalse((self.repository / "local.txt").exists())
+        self.assertTrue((self.repository / "incoming.txt").exists())
+        self.assertEqual(personal.read_text(encoding="utf-8"), "untracked personal work\n")
 
-    def test_detached_head_skips_update(self):
+    def test_detached_head_is_aligned_and_reattached_to_selected_branch(self):
         revision = self.clone()
         self.git(self.repository, "checkout", "--detach", revision)
-        self.publish()
-        before = self.snapshot()
-        self.assertEqual(self.update(), "detached")
-        self.assertEqual(self.snapshot(), before)
-        self.assertEqual(self.git(self.repository, "branch", "--show-current"), "")
+        self.write(self.repository, "tracked.txt", "detached unfinished work\n")
+        expected = self.publish()
+        self.assertEqual(self.update(), "updated")
+        self.assertEqual(self.git(self.repository, "rev-parse", "HEAD"), expected)
+        self.assertEqual(self.git(self.repository, "branch", "--show-current"), "main")
+        self.assertEqual((self.repository / "tracked.txt").read_text(encoding="utf-8"), "initial\n")
 
-    def test_unavailable_remote_returns_offline_and_keeps_checkout(self):
+    def test_unavailable_remote_returns_offline_and_preserves_dirty_checkout(self):
         self.clone()
+        self.write(self.repository, "tracked.txt", "unfinished local changes\n")
+        self.write(self.repository, ".gitignore", "cache/\n")
+        self.write(self.repository, "cache/keep", "ignored data\n")
+        self.write(self.repository, "personal.txt", "untracked data\n")
         before = self.snapshot()
         unavailable = self.base / "does-not-exist.git"
         self.assertFalse(unavailable.exists())
@@ -190,7 +243,22 @@ class RepositoryUpdateTests(TemporaryTestCase):
         self.assertEqual(self.snapshot(), before)
         self.assertTrue((self.repository / "gui.py").is_file())
 
-    def test_switch_to_new_branch_only_when_it_fast_forwards_current_head(self):
+    def test_fetch_timeout_returns_offline_and_preserves_dirty_checkout(self):
+        self.clone()
+        self.write(self.repository, "tracked.txt", "local work before timeout\n")
+        before = self.snapshot()
+        original_git = container.git
+
+        def timeout_fetch(root, *args):
+            if "fetch" in args:
+                raise container.BootstrapError("Git 执行失败或超时；现有代码已保留")
+            return original_git(root, *args)
+
+        with mock.patch.object(container, "git", side_effect=timeout_fetch):
+            self.assertEqual(self.update(), "offline")
+        self.assertEqual(self.snapshot(), before)
+
+    def test_switch_to_new_branch_preserves_previous_branch_and_origin(self):
         original = self.clone()
         self.git(self.seed, "checkout", "-b", "feature")
         target = self.publish(relative="feature.txt", branch="feature")
@@ -202,7 +270,7 @@ class RepositoryUpdateTests(TemporaryTestCase):
         self.assertEqual((self.repository / ".git" / "config").read_bytes(), before_config)
         self.assertTrue((self.repository / "feature.txt").is_file())
 
-    def test_switch_to_existing_target_branch_fast_forwards_without_resetting_main(self):
+    def test_switch_to_existing_target_branch_preserves_previous_branch(self):
         original = self.clone()
         self.git(self.repository, "branch", "feature")
         self.git(self.seed, "checkout", "-b", "feature")
@@ -214,31 +282,162 @@ class RepositoryUpdateTests(TemporaryTestCase):
         self.assertEqual(self.git(self.repository, "rev-parse", "main"), original)
         self.assertEqual((self.repository / ".git" / "config").read_bytes(), before_config)
 
-    def test_branch_switch_refuses_to_discard_current_branch_commits(self):
+    def test_branch_switch_aligns_even_when_current_branch_has_local_commits(self):
         self.clone()
         self.git(self.seed, "checkout", "-b", "feature")
-        self.publish(relative="feature.txt", branch="feature")
+        target = self.publish(relative="feature.txt", branch="feature")
         self.write(self.repository, "local.txt", "local main commit\n")
-        self.commit(self.repository, "keep local main")
-        before = self.snapshot()
-        self.assertEqual(self.update(branch="feature"), "diverged")
-        self.assertEqual(self.snapshot(), before)
-        self.assertEqual(self.git(self.repository, "branch", "--show-current"), "main")
-        self.assertFalse((self.repository / "feature.txt").exists())
+        local_main = self.commit(self.repository, "keep local main branch")
+        self.assertEqual(self.update(branch="feature"), "updated")
+        self.assertEqual(self.git(self.repository, "branch", "--show-current"), "feature")
+        self.assertEqual(self.git(self.repository, "rev-parse", "HEAD"), target)
+        self.assertEqual(self.git(self.repository, "rev-parse", "main"), local_main)
+        self.assertFalse((self.repository / "local.txt").exists())
+        self.assertTrue((self.repository / "feature.txt").exists())
 
-    def test_existing_target_branch_with_diverged_local_commits_is_not_reset(self):
-        self.clone()
+    def test_existing_target_branch_with_diverged_local_commits_is_reset(self):
+        original = self.clone()
         self.git(self.repository, "checkout", "-b", "feature")
         self.write(self.repository, "local-feature.txt", "unfinished feature\n")
-        local_feature = self.commit(self.repository, "local feature")
+        self.commit(self.repository, "local feature")
         self.git(self.repository, "checkout", "main")
         self.git(self.seed, "checkout", "-b", "feature")
-        self.publish(relative="remote-feature.txt", branch="feature")
+        target = self.publish(relative="remote-feature.txt", branch="feature")
+        self.assertEqual(self.update(branch="feature"), "updated")
+        self.assertEqual(self.git(self.repository, "branch", "--show-current"), "feature")
+        self.assertEqual(self.git(self.repository, "rev-parse", "feature"), target)
+        self.assertEqual(self.git(self.repository, "rev-parse", "main"), original)
+        self.assertFalse((self.repository / "local-feature.txt").exists())
+
+    def test_missing_gui_in_fetched_target_preserves_dirty_checkout(self):
+        self.clone()
+        (self.seed / "gui.py").unlink()
+        self.publish(relative="tracked.txt", content="not a backend anymore\n")
+        self.write(self.repository, "tracked.txt", "local changes\n")
         before = self.snapshot()
-        self.assertEqual(self.update(branch="feature"), "diverged")
+        with self.assertRaisesRegex(container.BootstrapError, "所选分支没有可用的 gui.py"):
+            self.update()
         self.assertEqual(self.snapshot(), before)
-        self.assertEqual(self.git(self.repository, "branch", "--show-current"), "main")
-        self.assertEqual(self.git(self.repository, "rev-parse", "feature"), local_feature)
+
+    def test_untracked_exact_path_conflict_preserves_all_local_files(self):
+        self.clone()
+        self.publish(relative="personal.txt", content="remote tracked file\n")
+        self.write(self.repository, "personal.txt", "untracked personal work\n")
+        self.write(self.repository, "tracked.txt", "keep these changes if conflict\n")
+        self.assert_conflict_preserves_checkout()
+
+    def test_ignored_exact_path_conflict_preserves_local_file(self):
+        self.write(self.seed, ".gitignore", "personal.txt\n")
+        self.publish()
+        self.clone()
+        self.write(self.repository, "personal.txt", "ignored personal work\n")
+        self.write(self.seed, "personal.txt", "remote tracked file\n")
+        self.git(self.seed, "add", "--force", "personal.txt")
+        self.commit(self.seed, "track previously ignored path")
+        self.git(self.seed, "push", "origin", "main")
+        self.assert_conflict_preserves_checkout()
+
+    def test_untracked_file_blocks_target_directory_without_being_removed(self):
+        self.clone()
+        self.publish(relative="personal/data.txt")
+        self.write(self.repository, "personal", "untracked file blocks directory\n")
+        self.assert_conflict_preserves_checkout()
+
+    def test_untracked_descendant_blocks_target_file_without_being_removed(self):
+        self.clone()
+        self.publish(relative="personal", content="remote file replaces directory\n")
+        self.write(self.repository, "personal/data.txt", "untracked descendant\n")
+        self.assert_conflict_preserves_checkout()
+
+    def test_ignored_descendant_blocks_target_file_without_being_removed(self):
+        self.write(self.seed, ".gitignore", "personal/\n")
+        self.publish()
+        self.clone()
+        self.write(self.repository, "personal/data.txt", "ignored descendant\n")
+        self.publish(relative="personal", content="remote file replaces ignored directory\n")
+        self.assert_conflict_preserves_checkout()
+
+    def test_untracked_path_with_unicode_and_spaces_is_not_split(self):
+        self.clone()
+        relative = "personal space/猫 data.txt"
+        self.publish(relative=relative, content="remote tracked file\n")
+        self.write(self.repository, relative, "untracked personal work\n")
+        self.assert_conflict_preserves_checkout()
+
+    def test_untracked_directory_symlink_blocks_target_descendant(self):
+        self.clone()
+        outside = self.base / "outside"
+        outside.mkdir()
+        self.write(outside, "keep.txt", "outside data\n")
+        self.symlink(self.repository / "personal", outside, directory=True)
+        self.publish(relative="personal/data.txt")
+        self.assert_conflict_preserves_checkout()
+        self.assertEqual((outside / "keep.txt").read_text(encoding="utf-8"), "outside data\n")
+        self.assertFalse((outside / "data.txt").exists())
+
+    def test_untracked_file_symlink_blocks_target_exact_path(self):
+        self.clone()
+        outside = self.write(self.base, "outside.txt", "outside data\n")
+        self.symlink(self.repository / "personal.txt", outside)
+        self.publish(relative="personal.txt")
+        self.assert_conflict_preserves_checkout()
+        self.assertEqual(outside.read_text(encoding="utf-8"), "outside data\n")
+
+    def test_dangling_symlink_blocks_target_path(self):
+        self.clone()
+        self.symlink(self.repository / "personal.txt", self.base / "missing.txt")
+        self.publish(relative="personal.txt")
+        self.assert_conflict_preserves_checkout()
+        self.assertTrue((self.repository / "personal.txt").is_symlink())
+
+    def test_remote_symlink_cannot_replace_directory_with_untracked_files(self):
+        self.clone()
+        outside = self.base / "outside"
+        outside.mkdir()
+        self.symlink(self.seed / "personal", outside, directory=True)
+        self.commit(self.seed, "target replaces a directory with a symlink")
+        self.git(self.seed, "push", "origin", "main")
+        self.write(self.repository, "personal/keep.txt", "untracked child\n")
+        self.assert_conflict_preserves_checkout()
+
+    def test_unrelated_untracked_symlink_is_preserved_while_updating(self):
+        self.clone()
+        outside = self.write(self.base, "outside.txt", "outside data\n")
+        link = self.repository / "personal.txt"
+        self.symlink(link, outside)
+        original_target = os.readlink(link)
+        expected = self.publish()
+        self.assertEqual(self.update(), "updated")
+        self.assertEqual(self.git(self.repository, "rev-parse", "HEAD"), expected)
+        self.assertTrue(link.is_symlink())
+        self.assertEqual(os.readlink(link), original_target)
+        self.assertEqual(outside.read_text(encoding="utf-8"), "outside data\n")
+
+    def test_local_edit_during_fetch_aborts_before_checkout(self):
+        self.clone()
+        self.publish(relative="tracked.txt", content="remote tracked changes\n")
+        self.write(self.repository, "tracked.txt", "pre-existing local changes\n")
+        original_git = container.git
+        expected_snapshot = []
+
+        def git_during_edit(root, *args):
+            result = original_git(root, *args)
+            if "fetch" in args:
+                self.write(self.repository, "tracked.txt", "concurrent local changes\n")
+                expected_snapshot.append(self.snapshot())
+            return result
+
+        with mock.patch.object(container, "git", side_effect=git_during_edit):
+            with self.assertRaisesRegex(container.BootstrapError, "更新期间工作区发生变化"):
+                self.update()
+        self.assertEqual(self.snapshot(), expected_snapshot[0])
+
+    def test_case_insensitive_exact_path_conflict_is_protected(self):
+        self.clone()
+        self.git(self.repository, "config", "core.ignorecase", "true")
+        self.publish(relative="PERSONAL.txt")
+        self.write(self.repository, "personal.txt", "untracked case alias\n")
+        self.assert_conflict_preserves_checkout()
 
     def test_non_git_nonempty_directory_is_not_overwritten(self):
         existing = self.write(self.repository, "gui.py", "# user-owned checkout\n")
@@ -262,6 +461,14 @@ class RepositoryUpdateTests(TemporaryTestCase):
         with self.assertRaises(container.BootstrapError):
             self.update(url="https://user:secret@example.invalid/private.git")
         self.assertEqual(self.snapshot(), before)
+
+
+class GitPathParsingTests(unittest.TestCase):
+    def test_nul_delimited_paths_keep_tabs_newlines_and_non_utf8_bytes(self):
+        paths = {b"space name", b"tab\tname", b"newline\nname", b"byte\xffname"}
+        result = subprocess.CompletedProcess([], 0, stdout=b"\0".join(sorted(paths)) + b"\0")
+        with mock.patch.object(container, "git", return_value=result):
+            self.assertEqual(container.git_paths(Path("unused"), "ls-files", "--others", "-z"), paths)
 
 
 class SelectionValidationTests(unittest.TestCase):

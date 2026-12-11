@@ -42,3 +42,7 @@ AzurLaneAutoScript.app/
 /docker/linux-arm64/data/
 /docker/linux-arm64/secrets/
 /docker/linux-arm64/__pycache__/
+/docker/linux-amd64/.env
+/docker/linux-amd64/data/
+/docker/linux-amd64/secrets/
+/docker/linux-amd64/__pycache__/

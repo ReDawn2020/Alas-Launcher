@@ -1,5 +1,5 @@
 # syntax=docker/dockerfile:1
-# Build on a Linux ARM64 machine: docker compose up -d --build
+# Shared runtime for Linux ARM64 and x86_64 (Docker calls x86_64 "amd64").
 FROM node:24-bookworm-slim AS node
 FROM python:3.14.9-slim-bookworm
 ARG TARGETARCH
@@ -9,7 +9,7 @@ ENV DEBIAN_FRONTEND=noninteractive \
     ALAS_DATA_DIR=/data HOME=/data/home \
     ALAS_ADB=/usr/bin/adb ADBUTILS_ADB_PATH=/usr/bin/adb \
     OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 TZ=Asia/Shanghai
-RUN test "$TARGETARCH" = arm64 \
+RUN case "$TARGETARCH" in arm64|amd64) ;; *) echo "Supported targets: linux/arm64, linux/amd64" >&2; exit 1 ;; esac \
     && apt-get update \
     && apt-get install -y --no-install-recommends \
       ca-certificates tzdata git adb openssh-client tini lsof \
@@ -22,8 +22,10 @@ COPY --from=node /usr/local/lib/node_modules/npm /usr/local/lib/node_modules/npm
 RUN ln -s ../lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm \
     && ln -s ../lib/node_modules/npm/bin/npx-cli.js /usr/local/bin/npx
 COPY uv-bootstrap.txt /tmp/uv-bootstrap.txt
-RUN python -m pip install --no-cache-dir --no-deps --require-hashes -r /tmp/uv-bootstrap.txt \
-    && python -c "import sys; assert sys.version_info[:3] == (3, 14, 9)" \
+# Explicit wheel URLs avoid pip choosing a newer manylinux tag on ARM64.
+# --only-binary prevents a source build when the target is not supported.
+RUN python -m pip install --no-cache-dir --no-deps --only-binary=:all: --require-hashes -r /tmp/uv-bootstrap.txt \
+    && python -c "import platform, sys; assert sys.version_info[:3] == (3, 14, 9); assert platform.machine() == {'arm64': 'aarch64', 'amd64': 'x86_64'}[sys.argv[1]]" "$TARGETARCH" \
     && uv --version && node --version && npm --version && adb version
 COPY container.py headless.py probe_runtime.py runtime.json /opt/alas-container/
 # The backend repository owns its exact dependency lock and original ONNX files.
