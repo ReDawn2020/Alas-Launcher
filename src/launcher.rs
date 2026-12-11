@@ -1187,6 +1187,14 @@ pub(crate) fn run() -> Result<()> {
     crate::i18n::apply_override(settings_store.get().language.as_deref());
     std::env::remove_var("AZURPILOT_RESUME_START");
     info!("Starting React launcher {}", env!("CARGO_PKG_VERSION"));
+    let context = tauri::generate_context!();
+    #[cfg(windows)]
+    let context = {
+        // Windows 窗口与托盘统一使用内嵌 PNG，保留透明通道。
+        let mut context = context;
+        context.set_default_window_icon(Some(tray_icon_for_platform()));
+        context
+    };
     tauri::Builder::default()
         .on_page_load(|webview, payload| {
             if payload.event() == tauri::webview::PageLoadEvent::Finished {
@@ -1249,7 +1257,7 @@ pub(crate) fn run() -> Result<()> {
             ctrlc::set_handler(move || { let _ = ctrl_controller.exit(); })?;
             Ok(())
         })
-        .build(tauri::generate_context!())?
+        .build(context)?
         .run(move |app, event| match event {
             tauri::RunEvent::ExitRequested { api, .. } => {
                 if !allow_for_run.load(Ordering::SeqCst) {
