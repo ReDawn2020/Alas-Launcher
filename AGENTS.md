@@ -1,6 +1,6 @@
 # AGENTS.md
 
-> **本地 ReDawnUI 适配版约定（2026-12-09）**：本文件下方保留上游说明作为历史参考；与下列约定冲突时，以用户确认的本地范围为准。保留五种语言、三平台、静态自定义图片、自动准备环境和启动时更新可编辑仓库。已删除原启动器自更新、金丝雀、Mirror 酱、视频音乐和到期限制，不得重新接入上游更新服务器或证书。运行工具与仓库选择保存在启动器私有目录，不覆盖 Alas 的 deploy 脚本、origin、依赖文件或调度代码；保存仓库选择时会同步 `config/deploy.yaml` 的 `Git.Repository` / `Git.Branch`（其余配置不动）。首次启动的默认仓库由构建时 `AZURPILOT_DEFAULT_REPOSITORY` / `AZURPILOT_DEFAULT_BRANCH` 决定，未配置且目录为空时按它直接克隆（老启动器做法）。设置页「安装目录」可指定一个便携文件夹（其下放 `.alas` 与 `Alas`）并持久化（Windows 注册表 / 其它平台用户配置目录，不在 exe 旁生成 `portable-root.txt`；浏览选中即自动保存，关闭设置窗口后自动重启生效，平时分组保持折叠）；启动时优先使用已有 `gui.py` 的完整目录，找不到才回退默认仓库克隆，目录不完整时设置页与启动流程都要给出明确提示。更新沿用上游 `deploy.git` 语义：fetch 后把仓库跟踪的文件强制对齐到所选分支（等价 `reset --hard`），只覆盖仓库跟踪的文件、不清理未跟踪文件、不改写 origin，不要改回“脏工作区跳过”。Python 兼容桥位于 `python/bridge.py`，测试位于 `tests/python/`；用户正在独立开发 MuMu 功能，不得修改 Alas 的模拟器与调度器文件。新增文案应覆盖五种语言（含 `zh-neko`）。当前用法见 `README.md` 与 `docs/local-alas.md`。
+> **本地 ReDawnUI 适配版约定（2026-12-09）**：本文件下方保留上游说明作为历史参考；与下列约定冲突时，以用户确认的本地范围为准。保留五种语言、三平台、静态自定义图片、自动准备环境和启动时更新可编辑仓库。已删除原启动器自更新、金丝雀、Mirror 酱和到期限制，不得重新接入上游更新服务器或证书。2026-12-12 按用户要求参考明石源恢复背景视频、视频音轨开关和关闭视频设置；媒体保存在启动器私有目录，窗口隐藏/最小化和减弱动态效果时暂停，Windows 托盘参考明石源使用 Fluent 自绘右键菜单，macOS 保留原生菜单。运行工具与仓库选择保存在启动器私有目录，不覆盖 Alas 的 deploy 脚本、origin、依赖文件或调度代码；保存仓库选择时会同步 `config/deploy.yaml` 的 `Git.Repository` / `Git.Branch`（其余配置不动）。首次启动的默认仓库由构建时 `AZURPILOT_DEFAULT_REPOSITORY` / `AZURPILOT_DEFAULT_BRANCH` 决定，未配置且目录为空时按它直接克隆（老启动器做法）。设置页「安装目录」可指定一个便携文件夹（其下放 `.alas` 与 `Alas`）并持久化（Windows 注册表 / 其它平台用户配置目录，不在 exe 旁生成 `portable-root.txt`；浏览选中即自动保存，关闭设置窗口后自动重启生效，平时分组保持折叠）；启动时优先使用已有 `gui.py` 的完整目录，找不到才回退默认仓库克隆，目录不完整时设置页与启动流程都要给出明确提示。更新沿用上游 `deploy.git` 语义：fetch 后把仓库跟踪的文件强制对齐到所选分支（等价 `reset --hard`），只覆盖仓库跟踪的文件、不清理未跟踪文件、不改写 origin，不要改回“脏工作区跳过”。Python 兼容桥位于 `python/bridge.py`，测试位于 `tests/python/`；用户正在独立开发 MuMu 功能，不得修改 Alas 的模拟器与调度器文件。新增文案应覆盖五种语言（含 `zh-neko`）。当前用法见 `README.md` 与 `docs/local-alas.md`。
 
 本文件为 ZCode 在本仓库中工作时提供指引。**必须使用中文与用户交流。**
 
@@ -39,7 +39,7 @@ cargo check            # 仅检查编译
 - `src/http_client.rs`：Rust 联网统一传输；HTTP/3 优先，回退 TCP 时使用 TLS 记录分片规避 SNI 识别，不兼容则回退普通 TLS；清单也可回退 TCP，见 `docs/network-transport.md`。禁止恢复旧清单域名回退。
 - `src/windows.rs`：窗口恢复、React 连接错误路由、保留的 WebUI 标题栏注入。
 - `src/main.rs`：模块入口、日志、信任登录、时间炸弹及通用窗口/文件命令。
-- `src/tray_menu.rs`：Windows 托盘右键自绘弹窗菜单（原生 Win32 HMENU 无法定制样式）：预建无边框透明窗口加载 `?view=tray`、DPI 定位、失焦/短时再点收起；菜单动作与 macOS 原生菜单共用 `handle_tray_menu_action`；ACL 见 `capabilities/tray-menu.json`。
+- `src/tray_menu.rs`：Windows Fluent 自绘托盘菜单、macOS 原生菜单，始终提供首页、显示/隐藏、退出；动作共用 `handle_tray_menu_action`，后端运行时保留实例与调度器控制。自绘窗口预建隐藏并等待就绪握手，按同一缓存快照定尺寸与渲染，失焦/Esc 收起。
 - `src/components.rs`：数据目录（便携模式下 exe 相邻 `.alas`）下 git/adb 二进制组件的按需下载、ZIP 校验、事务提交/恢复，以及 deploy 引导脚本/模板的仓库 raw 直连下载（跟随 master，按系统选模板，`config/` 下 json 一律不碰）。
 - `src/setup.rs`：内嵌 uv 引导、Python 3.14.x 安装与可重定位 `.venv`、deploy 脚本驱动的 git 拉取/前端构建/uv sync（多镜像回退）、配置迁移与用户主动环境修复。
 - `src/nodejs.rs`：构建后端前端前检测 Node.js/npm；缺失或版本不足时自动下载带固定 SHA-256 的 Node.js 24 便携包，放入数据目录（便携模式下 exe 相邻 `.alas`）下的 `tools/nodejs/`，仅设置构建子进程 PATH。下载源可在设置中独立选择自动/淘宝镜像/南京大学/官方源，失败时回退，所有来源使用同一官方摘要。三平台均支持 x64/ARM64，解压复用 `.venv` Python，不修改系统 Node.js。

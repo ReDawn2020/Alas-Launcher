@@ -71,10 +71,12 @@ beforeEach(() => {
   bridge.command.mockReset().mockImplementation(defaultCommand);
   bridge.getContext.mockReset().mockResolvedValue({ locale: "en", version: "2.2.5", platform: "windows", repositoryConfigured: true });
   window.matchMedia = vi.fn().mockReturnValue({
-    matches: true,
+    matches: false,
     addEventListener() {},
     removeEventListener() {},
   });
+  vi.spyOn(HTMLMediaElement.prototype, "play").mockResolvedValue();
+  vi.spyOn(HTMLMediaElement.prototype, "pause").mockImplementation(() => {});
   HTMLDialogElement.prototype.showModal = function () { this.setAttribute("open", ""); };
   HTMLDialogElement.prototype.close = function () { this.removeAttribute("open"); };
 });
@@ -128,8 +130,9 @@ describe("launcher settings", () => {
     expect(screen.queryByRole("switch", { name: "Start the service on launch" })).toBeNull();
     expect(bridge.command.mock.calls.some(([name]) => name === "settings_set")).toBe(false);
   });
-  it("saves only the supported settings contract and removes retired controls", async () => {
-    const legacy = { ...resolveSettings(), audioEnabled: true, customBackgroundVideo: "old.mp4", skipUpdate: true, updateChannel: "canary", useMirrorChyan: true, mirrorChyanCdk: "old" };
+  it("keeps media settings in the supported contract while removing retired controls", async () => {
+    const media = resolveSettings({ audioEnabled: true, customBackgroundVideo: "old.mp4" });
+    const legacy = { ...media, skipUpdate: true, updateChannel: "canary", useMirrorChyan: true, mirrorChyanCdk: "old" };
     bridge.command.mockImplementation(async (name: string, args?: { settings: LauncherSettings }) => {
       if (name === "settings_get") return legacy;
       if (name === "settings_set") return args!.settings;
@@ -137,16 +140,18 @@ describe("launcher settings", () => {
     });
     await mount();
     await openSettings();
-    for (const label of ["Play background music", "Disable background video", "Skip updates", "Use MirrorChyan for source updates"]) {
+    expect(screen.getByRole("switch", { name: "Play background music" })).toHaveProperty("checked", true);
+    expect(screen.getByRole("switch", { name: "Disable background video" })).toHaveProperty("checked", false);
+    expect(screen.getByText("Choose file", { selector: 'button[aria-label="Custom background video"]' })).toBeTruthy();
+    for (const label of ["Skip updates", "Use MirrorChyan for source updates"]) {
       expect(screen.queryByRole("switch", { name: label })).toBeNull();
     }
     for (const label of ["Update channel", "Update download source"]) {
       expect(screen.queryByRole("combobox", { name: label })).toBeNull();
     }
-    expect(screen.queryByLabelText("Custom background video")).toBeNull();
     expect(screen.queryByLabelText("MirrorChyan CDK")).toBeNull();
     fireEvent.click(screen.getByRole("switch", { name: "Start the service on launch" }));
-    await waitFor(() => expect(bridge.command).toHaveBeenCalledWith("settings_set", { settings: { ...resolveSettings(), autoStartService: true } }));
+    await waitFor(() => expect(bridge.command).toHaveBeenCalledWith("settings_set", { settings: { ...media, autoStartService: true } }));
   });
   it("saves named mirrors without showing URL paths", async () => {
     mockSettings();
@@ -280,19 +285,81 @@ describe("install directory", () => {
   });
 });
 
-describe("static background", () => {
+describe("background media", () => {
   const enableNativeAssets = () => {
     bridge.native = true;
     vi.stubGlobal("__TAURI_INTERNALS__", {
       convertFileSrc: (filePath: string) => `http://asset.localhost/${encodeURIComponent(filePath)}`,
     });
   };
-  it("only renders a static built-in background without media elements", async () => {
-    await mount();
-    expect(document.querySelector("img[aria-hidden='true']")).toBeTruthy();
-    expect(document.querySelector("video, audio")).toBeNull();
+  const video = () => document.querySelector<HTMLVideoElement>("video")!;
+  const poster = () => document.querySelector<HTMLImageElement>("img[aria-hidden='true']")!;
+  const chooseFile = (kind: "image" | "video") => screen.getByText("Choose file", {
+    selector: `button[aria-label="Custom background ${kind}"]`,
   });
-  it("persists an image selection, refreshes reused paths, and restores the built-in image on clear", async () => {
+  const clearFile = async (kind: "image" | "video") => {
+    const menuButton = within(screen.getByRole("alertdialog"))
+      .getAllByRole("button", { name: `Custom background ${kind}` })
+      .find(button => button.hasAttribute("aria-haspopup"))!;
+    fireEvent.click(menuButton);
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Clear" }));
+  };
+  it.each([
+    { disableBackgroundVideo: true },
+    { reducedMotion: true },
+  ])("waits for saved media preferences before loading or playing video: %j", async (saved) => {
+    let complete!: (settings: LauncherSettings) => void;
+    const pending = new Promise<LauncherSettings>((resolve) => { complete = resolve; });
+    bridge.command.mockImplementation((name: string) => name === "settings_get" ? pending : defaultCommand(name));
+    await mount();
+    expect(video()).toBeNull();
+    expect(HTMLMediaElement.prototype.play).not.toHaveBeenCalled();
+    await act(async () => { complete(resolveSettings(saved)); });
+    if (saved.disableBackgroundVideo) expect(video()).toBeNull();
+    else expect(video()).not.toBeNull();
+    expect(HTMLMediaElement.prototype.play).not.toHaveBeenCalled();
+  });
+  it("plays the built-in looping video muted by default without autoplay", async () => {
+    await mount();
+    expect(poster()).toBeTruthy();
+    expect(video().getAttribute("src")).toContain("bg.mp4");
+    expect(video().getAttribute("poster")).toBe(poster().getAttribute("src"));
+    expect(video()).toHaveProperty("muted", true);
+    expect(video()).toHaveProperty("loop", true);
+    expect(video()).toHaveProperty("playsInline", true);
+    expect(video()).toHaveProperty("preload", "auto");
+    expect(video().hasAttribute("autoplay")).toBe(false);
+    expect(HTMLMediaElement.prototype.play).toHaveBeenCalled();
+    expect(document.querySelector("audio")).toBeNull();
+  });
+  it("restores audio and disabled video, then applies both switches without reloading the video", async () => {
+    mockSettings(resolveSettings({ audioEnabled: true, disableBackgroundVideo: true }));
+    await mount();
+    expect(video()).toBeNull();
+    expect(poster()).toBeTruthy();
+    await openSettings();
+    const audio = screen.getByRole("switch", { name: "Play background music" });
+    const disabled = screen.getByRole("switch", { name: "Disable background video" });
+    expect(audio).toHaveProperty("checked", true);
+    expect(disabled).toHaveProperty("checked", true);
+    fireEvent.click(disabled);
+    await waitFor(() => expect(video()).toHaveProperty("muted", false));
+    const element = video();
+    const source = element.src;
+    fireEvent.click(audio);
+    await waitFor(() => expect(element).toHaveProperty("muted", true));
+    expect(video()).toBe(element);
+    expect(video().src).toBe(source);
+    fireEvent.click(disabled);
+    await waitFor(() => expect(video()).toBeNull());
+    expect(bridge.command).toHaveBeenCalledWith("settings_set", {
+      settings: resolveSettings({ audioEnabled: false, disableBackgroundVideo: true }),
+    });
+    cleanup();
+    await mount();
+    expect(video()).toBeNull();
+  });
+  it("switches a playing video to the selected image, refreshes reused paths, and restores the built-in image on clear", async () => {
     enableNativeAssets();
     const path = "C:/backgrounds/custom.webp";
     let settings = resolveSettings();
@@ -303,39 +370,182 @@ describe("static background", () => {
       return defaultCommand(name);
     });
     await mount();
-    const background = document.querySelector<HTMLImageElement>("img[aria-hidden='true']")!;
+    const background = poster();
     const original = background.src;
+    expect(video()).not.toBeNull();
     await openSettings();
-    const choose = screen.getByText("Choose file", { selector: 'button[aria-label="Custom background image"]' });
-    fireEvent.click(choose);
+    fireEvent.click(chooseFile("image"));
     await waitFor(() => expect(background.src).toContain(encodeURIComponent(path)));
+    expect(video()).toBeNull();
+    expect(settings.disableBackgroundVideo).toBe(true);
+    expect(screen.getByRole("switch", { name: "Disable background video" })).toHaveProperty("checked", true);
     expect(bridge.command).toHaveBeenCalledWith("pick_background_file", { kind: "image" });
     const first = background.src;
-    fireEvent.click(choose);
+    fireEvent.click(chooseFile("image"));
     await waitFor(() => expect(background.src).not.toBe(first));
-    const settingsDialog = screen.getByRole("alertdialog");
-    const menuButton = within(settingsDialog).getAllByRole("button", { name: "Custom background image" })
-      .find(button => button.hasAttribute("aria-haspopup"))!;
-    fireEvent.click(menuButton);
-    fireEvent.click(await screen.findByRole("menuitem", { name: "Clear" }));
+    await clearFile("image");
     await waitFor(() => expect(settings.customBackgroundImage).toBeNull());
     await waitFor(() => expect(background.src).toBe(original));
-    expect(document.querySelector("video, audio")).toBeNull();
+    expect(video()).toBeNull();
   });
   it("keeps the saved static image when a new image fails to save", async () => {
     enableNativeAssets();
     const old = "C:/backgrounds/old.webp";
     bridge.command.mockImplementation(async (name: string) => {
-      if (name === "settings_get") return resolveSettings({ customBackgroundImage: old });
+      if (name === "settings_get") return resolveSettings({ customBackgroundImage: old, disableBackgroundVideo: true });
       if (name === "pick_background_file") return "C:/backgrounds/new.webp";
       if (name === "settings_set") throw new Error("Cannot save image");
       return defaultCommand(name);
     });
     await mount();
     await openSettings();
-    fireEvent.click(screen.getByText("Choose file", { selector: 'button[aria-label="Custom background image"]' }));
+    fireEvent.click(chooseFile("image"));
     expect(await screen.findByRole("alert")).toHaveProperty("textContent", "Error: Cannot save image");
-    expect(document.querySelector<HTMLImageElement>("img[aria-hidden='true']")!.src).toContain(encodeURIComponent(old));
+    expect(poster().src).toContain(encodeURIComponent(old));
+  });
+  it("imports a video, refreshes the same path, falls back on failure, and clears back to the built-in video", async () => {
+    enableNativeAssets();
+    const path = "C:/backgrounds/custom video.mp4";
+    const image = "C:/backgrounds/poster.webp";
+    let settings = resolveSettings({ disableBackgroundVideo: true, audioEnabled: true, customBackgroundImage: image });
+    bridge.command.mockImplementation(async (name: string, args?: { settings: LauncherSettings }) => {
+      if (name === "pick_background_file") return path;
+      if (name === "settings_set") settings = args!.settings;
+      if (name === "settings_get" || name === "settings_set") return settings;
+      return defaultCommand(name);
+    });
+    await mount();
+    await openSettings();
+    fireEvent.click(chooseFile("video"));
+    await waitFor(() => expect(video()?.src).toContain(encodeURIComponent(path)));
+    expect(bridge.command).toHaveBeenCalledWith("pick_background_file", { kind: "video" });
+    expect(settings).toEqual(resolveSettings({ audioEnabled: true, customBackgroundVideo: path, customBackgroundImage: image }));
+    expect(video()).toHaveProperty("muted", false);
+    expect(video().poster).toContain(encodeURIComponent(image));
+    const first = video().src;
+    fireEvent.click(chooseFile("video"));
+    await waitFor(() => expect(video().src).not.toBe(first));
+    expect(video().src).toContain("?v=");
+    const retried = video().src;
+    fireEvent.error(video());
+    await waitFor(() => expect(video().src).toContain("bg.mp4"));
+    expect(await screen.findByText(translator("en")("settings_background_video_failed"))).toBeTruthy();
+    expect(settings.customBackgroundVideo).toBe(path);
+    // 失败不清除已保存的视频；重新选择同一路径允许重新尝试解码。
+    fireEvent.click(chooseFile("video"));
+    await waitFor(() => expect(video().src).toContain(encodeURIComponent(path)));
+    expect(video().src).not.toBe(retried);
+    expect(screen.queryByText(translator("en")("settings_background_video_failed"))).toBeNull();
+    const source = video().src;
+    const element = video();
+    fireEvent.click(screen.getByRole("switch", { name: "Play background music" }));
+    await waitFor(() => expect(video()).toHaveProperty("muted", true));
+    expect(video()).toBe(element);
+    expect(video().src).toBe(source);
+    await clearFile("video");
+    await waitFor(() => expect(settings.customBackgroundVideo).toBeNull());
+    await waitFor(() => expect(video().src).toContain("bg.mp4"));
+    expect(poster().src).toContain(encodeURIComponent(image));
+    expect(settings.audioEnabled).toBe(false);
+  });
+  it("rolls back a rejected video selection and leaves cancelled selections untouched", async () => {
+    enableNativeAssets();
+    const old = "C:/backgrounds/old.mp4";
+    let selection: string | null = "C:/backgrounds/new.mp4";
+    bridge.command.mockImplementation(async (name: string) => {
+      if (name === "settings_get") return resolveSettings({ customBackgroundVideo: old });
+      if (name === "pick_background_file") return selection;
+      if (name === "settings_set") throw new Error("Cannot save video");
+      return defaultCommand(name);
+    });
+    await mount();
+    const source = video().src;
+    await openSettings();
+    fireEvent.click(chooseFile("video"));
+    expect(await screen.findByRole("alert")).toHaveProperty("textContent", "Error: Cannot save video");
+    expect(video().src).toBe(source);
+    expect(video().src).toContain(encodeURIComponent(old));
+    selection = null;
+    const saves = bridge.command.mock.calls.filter(([name]) => name === "settings_set").length;
+    fireEvent.click(chooseFile("video"));
+    await waitFor(() => expect(chooseFile("video")).toHaveProperty("disabled", false));
+    expect(bridge.command.mock.calls.filter(([name]) => name === "settings_set")).toHaveLength(saves);
+    expect(video().src).toBe(source);
+  });
+  it("restores a saved custom video in Tauri and uses built-in assets in browser preview", async () => {
+    const path = "C:/backgrounds/saved.mp4";
+    const image = "C:/backgrounds/saved.webp";
+    mockSettings(resolveSettings({ customBackgroundVideo: path, customBackgroundImage: image, audioEnabled: true }));
+    await mount();
+    expect(video().src).toContain("bg.mp4");
+    expect(poster().src).not.toContain(encodeURIComponent(image));
+    cleanup();
+    enableNativeAssets();
+    await mount();
+    expect(video().src).toContain(encodeURIComponent(path));
+    expect(video().src).toContain("?v=");
+    expect(video()).toHaveProperty("muted", false);
+    expect(poster().src).toContain(encodeURIComponent(image));
+  });
+  it("pauses on hide and system or saved reduced motion, resumes only when allowed, and stops on unmount", async () => {
+    let hidden = false;
+    let reduced = false;
+    const motionQuery = "(prefers-reduced-motion: reduce)";
+    const motionListeners = new Set<(event: MediaQueryListEvent) => void>();
+    const motionChanged = () => {
+      const event = { matches: reduced, media: motionQuery } as MediaQueryListEvent;
+      for (const listener of [...motionListeners]) listener(event);
+    };
+    const removeMotionListener = vi.fn((_event: string, callback: (event: MediaQueryListEvent) => void) => {
+      motionListeners.delete(callback);
+    });
+    const defaultMatchMedia = window.matchMedia;
+    vi.spyOn(document, "hidden", "get").mockImplementation(() => hidden);
+    window.matchMedia = vi.fn().mockImplementation((query: string) => query === motionQuery ? {
+      media: query,
+      get matches() { return reduced; },
+      addEventListener: (_event: string, callback: (event: MediaQueryListEvent) => void) => {
+        motionListeners.add(callback);
+      },
+      removeEventListener: removeMotionListener,
+    } : defaultMatchMedia(query));
+    mockSettings();
+    await mount();
+    const play = vi.mocked(HTMLMediaElement.prototype.play);
+    const pause = vi.mocked(HTMLMediaElement.prototype.pause);
+    play.mockClear();
+    pause.mockClear();
+    act(() => { hidden = true; document.dispatchEvent(new Event("visibilitychange")); });
+    expect(pause).toHaveBeenCalledOnce();
+    expect(play).not.toHaveBeenCalled();
+    act(() => { hidden = false; document.dispatchEvent(new Event("visibilitychange")); });
+    expect(play).toHaveBeenCalledOnce();
+    act(() => { reduced = true; motionChanged(); });
+    play.mockClear();
+    act(() => { hidden = true; document.dispatchEvent(new Event("visibilitychange")); });
+    act(() => { hidden = false; document.dispatchEvent(new Event("visibilitychange")); });
+    expect(play).not.toHaveBeenCalled();
+    await openSettings();
+    expect(await screen.findByText(translator("en")("settings_background_video_paused"))).toBeTruthy();
+    act(() => { reduced = false; motionChanged(); });
+    expect(play).toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("switch", { name: "Reduce motion" }));
+    await waitFor(() => expect(document.documentElement.classList.contains("reduced-motion")).toBe(true));
+    play.mockClear();
+    act(() => { hidden = true; document.dispatchEvent(new Event("visibilitychange")); });
+    act(() => { hidden = false; document.dispatchEvent(new Event("visibilitychange")); });
+    expect(play).not.toHaveBeenCalled();
+    pause.mockClear();
+    cleanup();
+    expect(pause).toHaveBeenCalled();
+    expect(removeMotionListener).toHaveBeenCalledWith("change", expect.any(Function));
+  });
+  it("handles a rejected play promise without interrupting launcher controls", async () => {
+    vi.mocked(HTMLMediaElement.prototype.play).mockRejectedValue(new Error("Playback is blocked"));
+    await mount();
+    fireEvent.click(screen.getByRole("button", { name: /Run$/ }));
+    expect(bridge.command).toHaveBeenCalledWith("launcher_start");
+    expect(screen.queryByRole("alert")).toBeNull();
   });
 });
 

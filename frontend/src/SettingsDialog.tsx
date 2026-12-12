@@ -9,8 +9,11 @@ import {
   Flash16Regular,
   Globe16Regular,
   Image16Regular,
+  OptionsSpeaker16Regular,
   Play16Regular,
   Power20Regular,
+  Video16Regular,
+  VideoProhibited16Regular,
   Window16Regular,
   Wrench16Regular,
 } from "@fluentui/react-icons";
@@ -129,6 +132,8 @@ export function SettingsDialog({
   accentColorLabel,
   defaultAccentColor,
   customBackgroundImageLabel,
+  customBackgroundVideoLabel,
+  backgroundVideoStatus,
   selectFileLabel,
   clearLabel,
   resetLabel,
@@ -138,6 +143,8 @@ export function SettingsDialog({
   autoStartServiceLabel,
   keepWebviewOnTrayLabel,
   reducedMotionLabel,
+  disableBackgroundVideoLabel,
+  audioEnabledLabel,
   preventSleepLabel,
   closeLabel,
   unsupportedLabel,
@@ -147,6 +154,9 @@ export function SettingsDialog({
   sourceLabels,
   onLanguageChange,
   onReducedMotionChange,
+  onAudioChange,
+  onDisableBackgroundVideoChange,
+  onCustomBackgroundVideoChange,
   onClose,
 }: {
   title: string;
@@ -187,6 +197,8 @@ export function SettingsDialog({
   accentColorLabel: string;
   defaultAccentColor: string;
   customBackgroundImageLabel: string;
+  customBackgroundVideoLabel: string;
+  backgroundVideoStatus?: string;
   selectFileLabel: string;
   clearLabel: string;
   resetLabel: string;
@@ -196,6 +208,8 @@ export function SettingsDialog({
   autoStartServiceLabel: string;
   keepWebviewOnTrayLabel: string;
   reducedMotionLabel: string;
+  disableBackgroundVideoLabel: string;
+  audioEnabledLabel: string;
   preventSleepLabel: string;
   closeLabel: string;
   unsupportedLabel: string;
@@ -205,6 +219,9 @@ export function SettingsDialog({
   sourceLabels: Record<SourceLabel, string>;
   onLanguageChange?: (locale: string | null) => void;
   onReducedMotionChange?: (reduced: boolean) => void;
+  onAudioChange?: (enabled: boolean) => void;
+  onDisableBackgroundVideoChange?: (disabled: boolean) => void;
+  onCustomBackgroundVideoChange?: (path: string | null) => void;
   onClose: () => void;
 }) {
   const [settings, setSettings] = useState<LauncherSettings | null>(null);
@@ -256,10 +273,14 @@ export function SettingsDialog({
       setSettings(saved);
       onLanguageChange?.(saved.language);
       onReducedMotionChange?.(saved.reducedMotion);
+      onAudioChange?.(saved.audioEnabled);
+      onDisableBackgroundVideoChange?.(saved.disableBackgroundVideo);
       window.dispatchEvent(new Event(SETTINGS_CHANGED_EVENT));
+      return saved;
     } catch (error) {
       setSettings(previous);
       setError(String(error));
+      return null;
     }
   };
   const update = async (patch: Partial<LauncherSettings>) => {
@@ -272,17 +293,25 @@ export function SettingsDialog({
     try { await persistSettings(next, settings); }
     finally { savingRef.current = false; setSaving(false); }
   };
-  const pickBackground = async () => {
+  const pickBackground = async (kind: "image" | "video") => {
     if (!settings || savingRef.current) return;
     savingRef.current = true;
     setSaving(true);
     setError("");
     try {
-      const path = await command<string | null>("pick_background_file", { kind: "image" });
+      const path = await command<string | null>("pick_background_file", { kind });
       if (path) {
-        const next = { ...settings, customBackgroundImage: path };
+        const next = {
+          ...settings,
+          ...(kind === "image"
+            ? { customBackgroundImage: path, disableBackgroundVideo: true }
+            : { customBackgroundVideo: path, disableBackgroundVideo: false }),
+        };
         setSettings(next);
-        await persistSettings(next, settings);
+        const saved = await persistSettings(next, settings);
+        if (saved && kind === "video") {
+          onCustomBackgroundVideoChange?.(saved.customBackgroundVideo);
+        }
       }
     } catch (error) { setError(String(error)); }
     finally { savingRef.current = false; setSaving(false); }
@@ -574,7 +603,7 @@ export function SettingsDialog({
                           menuButton={menuButton}
                           primaryActionButton={{
                             "aria-label": customBackgroundImageLabel,
-                            onClick: () => void pickBackground(),
+                            onClick: () => void pickBackground("image"),
                           }}
                           disabled={saving}>{selectFileLabel}</SplitButton>
                       )}
@@ -589,10 +618,44 @@ export function SettingsDialog({
                     </MenuPopover>
                   </Menu>
                 </SettingCard>
+                <SettingCard icon={Video16Regular} title={customBackgroundVideoLabel}
+                  status={backgroundVideoStatus}>
+                  <Menu>
+                    <MenuTrigger disableButtonEnhancement>
+                      {(menuButton) => (
+                        <SplitButton size="small" className={styles.settingActionMain}
+                          menuButton={menuButton}
+                          primaryActionButton={{
+                            "aria-label": customBackgroundVideoLabel,
+                            onClick: () => void pickBackground("video"),
+                          }}
+                          disabled={saving}>{selectFileLabel}</SplitButton>
+                      )}
+                    </MenuTrigger>
+                    <MenuPopover>
+                      <MenuList>
+                        <MenuItem disabled={!settings.customBackgroundVideo}
+                          onClick={() => void update({ customBackgroundVideo: null })}>
+                          {clearLabel}
+                        </MenuItem>
+                      </MenuList>
+                    </MenuPopover>
+                  </Menu>
+                </SettingCard>
                 <SettingCard icon={Accessibility16Regular} title={reducedMotionLabel}>
                   <Switch aria-label={reducedMotionLabel} disabled={saving}
                     checked={settings.reducedMotion}
                     onChange={(_e, data) => void update({ reducedMotion: data.checked })} />
+                </SettingCard>
+                <SettingCard icon={OptionsSpeaker16Regular} title={audioEnabledLabel}>
+                  <Switch aria-label={audioEnabledLabel} disabled={saving}
+                    checked={settings.audioEnabled}
+                    onChange={(_e, data) => void update({ audioEnabled: data.checked })} />
+                </SettingCard>
+                <SettingCard icon={VideoProhibited16Regular} title={disableBackgroundVideoLabel}>
+                  <Switch aria-label={disableBackgroundVideoLabel} disabled={saving}
+                    checked={settings.disableBackgroundVideo}
+                    onChange={(_e, data) => void update({ disableBackgroundVideo: data.checked })} />
                 </SettingCard>
                 <div className={styles.settingsGroupTitle}>{sourcesGroupLabel}</div>
                 {sourceGroups.map((group) => {

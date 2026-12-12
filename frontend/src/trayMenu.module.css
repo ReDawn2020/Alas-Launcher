@@ -16,6 +16,8 @@
 }
 
 .item {
+  flex: none;
+  box-sizing: border-box;
   display: flex;
   align-items: center;
   justify-content: flex-start;
@@ -135,7 +137,19 @@
   background: var(--colorSubtleBackgroundPressed);
 }
 
+.instances {
+  min-height: 0;
+  flex: 0 1 auto;
+  overflow-y: auto;
+  scrollbar-width: thin;
+}
+
+.instances .item {
+  width: 100%;
+}
+
 .separator {
+  flex: none;
   height: 1px;
   margin: 4px 0;
   background: var(--colorNeutralStroke3);

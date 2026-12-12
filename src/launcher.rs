@@ -328,6 +328,8 @@ impl Launcher {
         let controller = self.clone();
         thread::spawn(move || {
             let mut sent = Instant::now() - progress::UPDATE_INTERVAL;
+            #[cfg(any(windows, target_os = "macos"))]
+            let mut tray_session = None;
             loop {
                 let mut model = controller.lock_model();
                 while !model.dirty && !controller.allow_exit.load(Ordering::SeqCst) {
@@ -357,6 +359,14 @@ impl Launcher {
                 model.dirty = false;
                 let snapshot = model.snapshot();
                 drop(model);
+                #[cfg(any(windows, target_os = "macos"))]
+                {
+                    let current = (snapshot.task_id, snapshot.backend_running);
+                    if tray_session != Some(current) {
+                        tray_session = Some(current);
+                        crate::tray_menu::refresh_tray_instances(&controller.app);
+                    }
+                }
                 let _ = controller
                     .app
                     .emit_to("launcher", "launcher://state", &snapshot);
@@ -1223,7 +1233,7 @@ pub(crate) fn run() -> Result<()> {
             crate::window_hide, crate::window_minimize, crate::window_toggle_maximize, crate::window_close, crate::window_exit_application,
             crate::window_start_dragging, crate::window_is_maximized, crate::window_fit_content,
             crate::tray_menu::tray_menu_action, crate::tray_menu::tray_menu_hide,
-            crate::tray_menu::tray_instances
+            crate::tray_menu::tray_instances, crate::tray_menu::tray_menu_ready
         ])
         .setup(move |app| {
             // 便携模式：背景图保存在 exe 相邻目录，编译期 asset scope 无法预知，
@@ -1317,12 +1327,9 @@ pub(crate) fn run() -> Result<()> {
 
 #[cfg(any(windows, target_os = "macos"))]
 fn create_tray(app: &mut tauri::App) -> Result<()> {
-    // Windows 的原生托盘菜单是 Win32 HMENU，由系统绘制、无法自定义样式：
-    // 右键改由 tray_menu 自绘弹窗接管，不再挂原生菜单；macOS 保留系统菜单。
+    app.manage(crate::tray_menu::TrayMenuState::default());
     #[cfg(target_os = "macos")]
     let menu = crate::tray_menu::native_menu(app.handle())?;
-    #[cfg(windows)]
-    app.manage(crate::tray_menu::TrayMenuState::default());
     let builder = TrayIconBuilder::with_id("main-tray")
         .icon(tray_icon_for_platform())
         .tooltip("ALAS++")
@@ -1331,9 +1338,16 @@ fn create_tray(app: &mut tauri::App) -> Result<()> {
             crate::tray_menu::handle_tray_menu_action(app, event.id().as_ref());
         })
         .on_tray_icon_event(|tray, event| {
+            if matches!(event, tauri::tray::TrayIconEvent::Enter { .. }) {
+                crate::tray_menu::refresh_tray_instances(tray.app_handle());
+            }
+            #[cfg(target_os = "macos")]
+            if matches!(event, tauri::tray::TrayIconEvent::Click { .. }) {
+                crate::tray_menu::refresh_tray_instances(tray.app_handle());
+                crate::tray_menu::refresh_tray_menu(tray.app_handle());
+            }
             #[cfg(windows)]
             match event {
-                // 左键/双击：后端运行中直接开 WebUI，否则回首页。
                 tauri::tray::TrayIconEvent::Click {
                     button: tauri::tray::MouseButton::Left,
                     button_state: tauri::tray::MouseButtonState::Up,
@@ -1343,6 +1357,7 @@ fn create_tray(app: &mut tauri::App) -> Result<()> {
                     button: tauri::tray::MouseButton::Left,
                     ..
                 } => {
+                    crate::tray_menu::hide_tray_menu_window(tray.app_handle());
                     let controller = tray.app_handle().state::<Arc<Launcher>>();
                     if controller.snapshot().backend_running {
                         controller.open_webui();
@@ -1350,35 +1365,25 @@ fn create_tray(app: &mut tauri::App) -> Result<()> {
                         let _ = show_launcher_home(tray.app_handle());
                     }
                 }
-                // 右键：弹出（或收起）自绘菜单弹窗。
                 tauri::tray::TrayIconEvent::Click {
                     button: tauri::tray::MouseButton::Right,
                     button_state: tauri::tray::MouseButtonState::Up,
                     position,
                     ..
                 } => {
-                    if let Err(error) =
-                        crate::tray_menu::show_tray_menu_popup(tray.app_handle(), position)
-                    {
+                    if let Err(error) = crate::tray_menu::show_tray_menu_popup(tray.app_handle(), position) {
                         warn!("Failed to show tray menu popup: {error:#}");
                     }
                 }
                 _ => {}
             }
-            #[cfg(target_os = "macos")]
-            if matches!(event, tauri::tray::TrayIconEvent::Click { .. }) {
-                crate::tray_menu::refresh_tray_menu(tray.app_handle());
-            }
-            #[cfg(not(any(windows, target_os = "macos")))]
-            let _ = (tray, event);
         });
     #[cfg(target_os = "macos")]
     let builder = builder.menu(&menu);
     builder.build(app)?;
-    // 预建隐藏弹窗：首次右键免 WebView2 初始化延迟。
     #[cfg(windows)]
     if let Err(error) = crate::tray_menu::ensure_tray_menu_window(app.handle()) {
-        warn!("Failed to prebuild tray menu window: {error:#}");
+        warn!("Failed to prebuild tray menu: {error:#}");
     }
     Ok(())
 }

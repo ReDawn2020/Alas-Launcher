@@ -50,4 +50,4 @@ commands.allow = [
 [[permission]]
 identifier = "allow-tray-menu"
 description = "Run tray popup menu actions, read scheduler instances and hide the popup window itself."
-commands.allow = ["tray_menu_action", "tray_menu_hide", "tray_instances"]
+commands.allow = ["tray_menu_action", "tray_menu_hide", "tray_instances", "tray_menu_ready"]

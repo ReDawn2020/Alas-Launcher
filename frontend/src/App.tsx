@@ -2,7 +2,7 @@
 // WinUI 3 / Fluent 2 look via official @fluentui/react-components; layout
 // tokens (Mica backdrop, hero ramp, spacing) stay in launcher.module.css.
 // One primary action per state, all state logic identical to before.
-import { useEffect, useMemo, useState, type ComponentType } from "react";
+import { useEffect, useMemo, useRef, useState, type ComponentType } from "react";
 import { Button, Spinner } from "@fluentui/react-components";
 import { convertFileSrc } from "@tauri-apps/api/core";
 import {
@@ -32,6 +32,7 @@ const TIP_INTERVAL_MS = 2000;
 import { Confirm } from "./Confirm";
 import { ErrorDialog } from "./ErrorDialog";
 import { SettingsDialog } from "./SettingsDialog";
+import background from "../../bg/bg.mp4";
 import backgroundPoster from "../../bg/loading.webp";
 import styles from "./launcher.module.css";
 
@@ -59,10 +60,25 @@ export function App({ defaultAccentColor = "#4cc2ff" }: { defaultAccentColor?: s
   const [tipIndex, setTipIndex] = useState(0);
   const [errorDialogOpen, setErrorDialogOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const video = useRef<HTMLVideoElement>(null);
   const [localeOverride, setLocaleOverride] = useState<string | null>(null);
   const [reducedMotion, setReducedMotion] = useState(false);
+  const [systemReducedMotion, setSystemReducedMotion] = useState(false);
+  const [audioEnabled, setAudioEnabled] = useState(false);
+  const [disableBackgroundVideo, setDisableBackgroundVideo] = useState(false);
+  const [mediaPrefsLoaded, setMediaPrefsLoaded] = useState(false);
   const [customBackgroundImage, setCustomBackgroundImage] = useState<string | null>(null);
+  const [customBackgroundVideo, setCustomBackgroundVideo] = useState({
+    path: null as string | null,
+    revision: 0,
+  });
+  const [failedVideoSrc, setFailedVideoSrc] = useState<string | null>(null);
   const [backgroundRevision, setBackgroundRevision] = useState(0);
+  const customVideoSrc = native && customBackgroundVideo.path
+    ? `${convertFileSrc(customBackgroundVideo.path)}?v=${customBackgroundVideo.revision}`
+    : null;
+  const videoFailed = customVideoSrc !== null && customVideoSrc === failedVideoSrc;
+  const videoSrc = !videoFailed && customVideoSrc ? customVideoSrc : background;
   const posterSrc = native && customBackgroundImage
     ? `${convertFileSrc(customBackgroundImage)}?v=${backgroundRevision}`
     : backgroundPoster;
@@ -84,19 +100,27 @@ export function App({ defaultAccentColor = "#4cc2ff" }: { defaultAccentColor?: s
         }
       })
       .catch((e) => setBridgeError(String(e)));
-    // 恢复语言、动效和静态背景；成功保存后重新读取偏好。
+    // 恢复语言、动效、音轨偏好与自定义背景；设置事件触发时也刷新缓存版本。
     const loadSettings = () => {
       command<LauncherSettings>("settings_get")
         .then((s) => {
           if (disposed) return;
           setLocaleOverride(s?.language ?? null);
           setReducedMotion(!!s?.reducedMotion);
+          setAudioEnabled(!!s?.audioEnabled);
+          setDisableBackgroundVideo(!!s?.disableBackgroundVideo);
           setCustomBackgroundImage(s?.customBackgroundImage ?? null);
+          const path = s?.customBackgroundVideo ?? null;
+          setCustomBackgroundVideo((current) => current.path === path ? current : {
+            path,
+            revision: Math.max(Date.now(), current.revision + 1),
+          });
           setBackgroundRevision((revision) => revision + 1);
         })
         .catch(() => {
           /* 设置读取失败时沿用系统语言与默认偏好 */
-        });
+        })
+        .finally(() => { if (!disposed) setMediaPrefsLoaded(true); });
     };
     loadSettings();
     window.addEventListener(SETTINGS_CHANGED_EVENT, loadSettings);
@@ -123,6 +147,30 @@ export function App({ defaultAccentColor = "#4cc2ff" }: { defaultAccentColor?: s
       cleanup?.();
     };
   }, []);
+  // Rust 用 Page Visibility 同步隐藏/最小化；恢复可见时仍尊重系统与设置中的减弱动效。
+  // 手动写 muted property，避免 WebView 对 React 静音属性处理不一致。
+  useEffect(() => {
+    const motion = window.matchMedia("(prefers-reduced-motion: reduce)");
+    const element = video.current;
+    const sync = () => {
+      setSystemReducedMotion(motion.matches);
+      if (!element) return;
+      element.muted = !audioEnabled;
+      if (document.hidden || motion.matches || reducedMotion || disableBackgroundVideo) {
+        element.pause();
+      } else {
+        void element.play().catch(() => {});
+      }
+    };
+    sync();
+    document.addEventListener("visibilitychange", sync);
+    motion.addEventListener("change", sync);
+    return () => {
+      document.removeEventListener("visibilitychange", sync);
+      motion.removeEventListener("change", sync);
+      element?.pause();
+    };
+  }, [mediaPrefsLoaded, reducedMotion, audioEnabled, disableBackgroundVideo, videoSrc]);
   // CSS 动画（步骤文字淡入、进度填充过渡）随设置一并停用。
   useEffect(() => {
     document.documentElement.classList.toggle("reduced-motion", reducedMotion);
@@ -276,7 +324,25 @@ export function App({ defaultAccentColor = "#4cc2ff" }: { defaultAccentColor?: s
   return (
     <div className={styles.shell}>
       <img className={styles.backgroundStill} src={posterSrc} alt="" aria-hidden="true"
-        onError={(event) => { event.currentTarget.src = backgroundPoster; }} />
+        onError={(event) => {
+          if (event.currentTarget.getAttribute("src") !== backgroundPoster) {
+            event.currentTarget.src = backgroundPoster;
+          }
+        }} />
+      {mediaPrefsLoaded && !disableBackgroundVideo && (
+        <video
+          key={videoSrc}
+          ref={video}
+          className={styles.background}
+          src={videoSrc}
+          poster={posterSrc}
+          preload="auto"
+          loop
+          playsInline
+          aria-hidden="true"
+          onError={videoSrc === customVideoSrc ? () => setFailedVideoSrc(videoSrc) : undefined}
+        />
+      )}
       <div className={styles.shade} />
       {!connection && (
         <>
@@ -601,6 +667,21 @@ export function App({ defaultAccentColor = "#4cc2ff" }: { defaultAccentColor?: s
           accentColorLabel={t("settings_accent_color")}
           defaultAccentColor={defaultAccentColor}
           customBackgroundImageLabel={t("settings_custom_background_image")}
+          customBackgroundVideoLabel={t("settings_custom_background_video")}
+          backgroundVideoStatus={videoFailed
+            ? t("settings_background_video_failed")
+            : !disableBackgroundVideo && (reducedMotion || systemReducedMotion)
+              ? t("settings_background_video_paused")
+              : undefined}
+          disableBackgroundVideoLabel={t("settings_disable_background_video")}
+          audioEnabledLabel={t("settings_audio")}
+          onCustomBackgroundVideoChange={(path) => {
+            // 相同扩展名的导入文件复用路径，重新选择时仍需刷新媒体缓存。
+            setCustomBackgroundVideo((current) => ({
+              path,
+              revision: Math.max(Date.now(), current.revision + 1),
+            }));
+          }}
           selectFileLabel={t("settings_select_file")}
           clearLabel={t("settings_clear")}
           resetLabel={t("settings_reset")}
@@ -621,6 +702,8 @@ export function App({ defaultAccentColor = "#4cc2ff" }: { defaultAccentColor?: s
             document.documentElement.lang = locale ?? context.locale;
           }}
           onReducedMotionChange={setReducedMotion}
+          onAudioChange={setAudioEnabled}
+          onDisableBackgroundVideoChange={setDisableBackgroundVideo}
           onClose={() => setSettingsOpen(false)}
         />
       )}

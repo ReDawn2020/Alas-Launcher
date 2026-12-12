@@ -47,7 +47,11 @@ function FluentShell({ children }: { children: ReactNode | ((light: boolean) => 
     };
     refresh();
     window.addEventListener(SETTINGS_CHANGED_EVENT, refresh);
-    return () => window.removeEventListener(SETTINGS_CHANGED_EVENT, refresh);
+    window.addEventListener("focus", refresh);
+    return () => {
+      window.removeEventListener(SETTINGS_CHANGED_EVENT, refresh);
+      window.removeEventListener("focus", refresh);
+    };
   }, []);
   const theme = makeTheme(accent, light);
   useEffect(() => {

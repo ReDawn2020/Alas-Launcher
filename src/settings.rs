@@ -1,7 +1,8 @@
-//! 本地 Alas 启动器设置。只保存桌面行为、静态背景和环境下载偏好。
+//! 本地 Alas 启动器设置。保存桌面行为、背景媒体和环境下载偏好。
 use anyhow::{anyhow, Result};
 use serde::{Deserialize, Serialize};
-use std::{path::{Path, PathBuf}, sync::{Arc, Mutex}};
+use sha2::{Digest, Sha256};
+use std::{io::{Read, Write}, path::{Path, PathBuf}, sync::{Arc, Mutex}};
 use tauri_plugin_dialog::DialogExt;
 use tracing::{info, warn};
 
@@ -12,10 +13,15 @@ pub struct Settings {
     pub auto_start_service: bool,
     pub keep_webview_on_tray: bool,
     pub reduced_motion: bool,
+    /// 关闭背景视频时改用图片；默认仍允许播放视频。
+    pub disable_background_video: bool,
     pub prevent_sleep: bool,
+    /// 播放背景视频自带的音轨，默认静音。
+    pub audio_enabled: bool,
     pub language: Option<String>,
     pub accent_color: Option<String>,
     pub custom_background_image: Option<String>,
+    pub custom_background_video: Option<String>,
     #[serde(flatten)]
     pub sources: crate::sources::Preferences,
 }
@@ -63,10 +69,13 @@ impl Store {
             auto_start_service: boolean("autoStartService"),
             keep_webview_on_tray: boolean("keepWebviewOnTray"),
             reduced_motion: boolean("reducedMotion"),
+            disable_background_video: boolean("disableBackgroundVideo"),
             prevent_sleep: boolean("preventSleep"),
+            audio_enabled: boolean("audioEnabled"),
             language: text("language"),
             accent_color: text("accentColor"),
             custom_background_image: text("customBackgroundImage"),
+            custom_background_video: text("customBackgroundVideo"),
             sources: crate::sources::Preferences {
                 download_source: read_source(raw("downloadSource")),
                 python_source: read_source(raw("pythonSource")),
@@ -89,12 +98,15 @@ impl Store {
             ("autoStartService", settings.auto_start_service),
             ("keepWebviewOnTray", settings.keep_webview_on_tray),
             ("reducedMotion", settings.reduced_motion),
+            ("disableBackgroundVideo", settings.disable_background_video),
             ("preventSleep", settings.prevent_sleep),
+            ("audioEnabled", settings.audio_enabled),
         ] { upsert(key, if value { "1" } else { "0" })?; }
         for (key, value) in [
             ("language", settings.language.as_deref()),
             ("accentColor", settings.accent_color.as_deref()),
             ("customBackgroundImage", settings.custom_background_image.as_deref()),
+            ("customBackgroundVideo", settings.custom_background_video.as_deref()),
         ] {
             if let Some(value) = value { upsert(key, value)?; }
             else { transaction.execute("DELETE FROM settings WHERE key=?1", [key])?; }
@@ -111,8 +123,8 @@ impl Store {
             Some(proxy) => { settings.sources.validate_proxy().map_err(|e| anyhow!(e))?; upsert("proxy", proxy.trim_end_matches('/'))?; }
             None => { transaction.execute("DELETE FROM settings WHERE key='proxy'", [])?; }
         }
-        // 旧安装器保存的更新令牌和视频配置不再使用，也不留在设置库里。
-        transaction.execute("DELETE FROM settings WHERE key IN ('skipUpdate','updateChannel','updateSource','useMirrorChyan','mirrorChyanCdk','audioEnabled','disableBackgroundVideo','customBackgroundVideo')", [])?;
+        // 旧安装器保存的更新配置和令牌不再使用，也不留在设置库里。
+        transaction.execute("DELETE FROM settings WHERE key IN ('skipUpdate','updateChannel','updateSource','useMirrorChyan','mirrorChyanCdk')", [])?;
         transaction.commit()?;
         Ok(())
     }
@@ -156,35 +168,102 @@ pub(crate) fn settings_set(window: tauri::WebviewWindow, store: tauri::State<'_,
     Ok(store.get())
 }
 
-/// 只允许静态图片；文件完整复制到私有目录后才返回新路径。
+#[derive(Clone, Copy)]
+enum BackgroundKind {
+    Image,
+    Video,
+}
+
+impl BackgroundKind {
+    fn parse(kind: &str) -> Result<Self> {
+        match kind {
+            "image" => Ok(Self::Image),
+            "video" => Ok(Self::Video),
+            _ => Err(anyhow!("Unsupported background kind: {kind}")),
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Image => "image",
+            Self::Video => "video",
+        }
+    }
+
+    fn filter_name(self) -> &'static str {
+        match self {
+            Self::Image => "Images",
+            Self::Video => "Videos",
+        }
+    }
+
+    fn extensions(self) -> &'static [&'static str] {
+        match self {
+            Self::Image => &["png", "jpg", "jpeg", "webp", "gif", "bmp", "avif"],
+            // 容器过滤不保证编解码器可用；实际播放能力由系统 WebView 决定。
+            Self::Video => &["mp4", "webm", "m4v", "mov", "ogv"],
+        }
+    }
+}
+
+/// 选择图片或视频，完整复制到私有目录后返回新路径；取消时不改动文件或设置。
 #[tauri::command]
 pub(crate) async fn pick_background_file(app: tauri::AppHandle, window: tauri::WebviewWindow, kind: String) -> Result<Option<String>, String> {
     crate::launcher::authorize(&window, true)?;
-    if kind != "image" { return Err("Only static image backgrounds are supported".to_string()); }
+    let kind = BackgroundKind::parse(&kind).map_err(|error| error.to_string())?;
     let (sender, receiver) = std::sync::mpsc::channel();
-    app.dialog().file().set_parent(&window).add_filter("Images", &["png", "jpg", "jpeg", "webp", "bmp", "avif"]).pick_file(move |path| {
+    app.dialog().file().set_parent(&window).add_filter(kind.filter_name(), kind.extensions()).pick_file(move |path| {
         let _ = sender.send(path.and_then(|path| path.into_path().ok()));
     });
     let source = tauri::async_runtime::spawn_blocking(move || receiver.recv()).await.map_err(|error| error.to_string())?.map_err(|error| error.to_string())?;
-    let Some(source) = source else { return Ok(None); };
-    let extension = source.extension().and_then(|value| value.to_str()).unwrap_or("").to_ascii_lowercase();
-    if !["png", "jpg", "jpeg", "webp", "bmp", "avif"].contains(&extension.as_str()) { return Err("Unsupported image format".to_string()); }
-    // 与 assetProtocol scope 一致，沿用原背景目录以支持已保存的自定义图片。
-    let directory = crate::repository::data_dir().join("backgrounds");
-    let destination = directory.join(format!("background_image.{extension}"));
     tauri::async_runtime::spawn_blocking(move || {
-        copy_background_file(&source, &destination).map_err(|error| error.to_string())?;
-        info!("Custom static background saved");
-        Ok(Some(destination.to_string_lossy().into_owned()))
+        // 与 assetProtocol scope 一致，保留已保存的旧背景文件供设置回滚使用。
+        let directory = crate::repository::data_dir().join("backgrounds");
+        let destination = import_background_file(source.as_deref(), kind, &directory).map_err(|error| error.to_string())?;
+        if destination.is_some() {
+            info!(kind = kind.name(), "Custom background saved");
+        }
+        Ok(destination.map(|path| path.to_string_lossy().into_owned()))
     }).await.map_err(|error| error.to_string())?
 }
-fn copy_background_file(source: &Path, destination: &Path) -> Result<()> {
-    let directory = destination.parent().ok_or_else(|| anyhow!("Missing background directory"))?;
+
+fn import_background_file(source: Option<&Path>, kind: BackgroundKind, directory: &Path) -> Result<Option<PathBuf>> {
+    let Some(source) = source else { return Ok(None); };
+    let extension = source.extension().and_then(|value| value.to_str()).unwrap_or("").to_ascii_lowercase();
+    if !kind.extensions().contains(&extension.as_str()) {
+        return Err(anyhow!("Unsupported {} format", kind.name()));
+    }
+    let mut file = std::fs::File::open(source)?;
+    if !file.metadata()?.is_file() {
+        return Err(anyhow!("The selected background must be a regular file"));
+    }
+    copy_background_file(&mut file, kind, &extension, directory).map(Some)
+}
+
+fn copy_background_file(source: &mut impl Read, kind: BackgroundKind, extension: &str, directory: &Path) -> Result<PathBuf> {
     std::fs::create_dir_all(directory)?;
     let mut temporary = tempfile::NamedTempFile::new_in(directory)?;
-    std::io::copy(&mut std::fs::File::open(source)?, &mut temporary)?;
-    temporary.persist(destination)?;
-    Ok(())
+    let mut digest = Sha256::new();
+    let mut buffer = [0_u8; 64 * 1024];
+    loop {
+        let length = match source.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(length) => length,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error.into()),
+        };
+        temporary.write_all(&buffer[..length])?;
+        digest.update(&buffer[..length]);
+    }
+    temporary.as_file().sync_all()?;
+    // 摘要取自实际复制的字节。视频内容变化时 URL 随之变化，避免 WebView 缓存旧视频。
+    // 同文件/同内容复选只复用目标，不替换正在播放的文件，也不提前删除旧背景。
+    let destination = directory.join(format!("background_{}_{:x}.{extension}", kind.name(), digest.finalize()));
+    match temporary.persist_noclobber(&destination) {
+        Ok(_) => Ok(destination),
+        Err(error) if error.error.kind() == std::io::ErrorKind::AlreadyExists && destination.is_file() => Ok(destination),
+        Err(error) => Err(error.error.into()),
+    }
 }
 fn read_source<T: serde::de::DeserializeOwned + Default>(value: Option<rusqlite::types::Value>) -> T {
     match value { Some(rusqlite::types::Value::Text(text)) => serde_json::from_value(serde_json::Value::String(text)).unwrap_or_default(), _ => T::default() }
@@ -192,20 +271,97 @@ fn read_source<T: serde::de::DeserializeOwned + Default>(value: Option<rusqlite:
 #[cfg(test)]
 mod tests {
     use super::*;
+
     #[test]
-    fn settings_round_trip_preserves_all_languages_and_has_no_removed_features() {
-        let store = Store::in_memory();
-        assert!(!store.get().prevent_sleep);
-        let mut settings = store.get();
-        settings.language = Some("zh-neko".into());
-        settings.custom_background_image = Some("picture.png".into());
-        settings.prevent_sleep = true;
-        store.set(&settings).unwrap();
-        let value = serde_json::to_value(store.get()).unwrap();
-        assert_eq!(value["language"], "zh-neko");
-        assert_eq!(value["customBackgroundImage"], "picture.png");
-        for key in ["audioEnabled", "customBackgroundVideo", "updateChannel", "mirrorChyanCdk", "skipUpdate"] { assert!(value.get(key).is_none()); }
+    fn media_defaults_are_compatible_with_existing_settings() {
+        for settings in [
+            Store::in_memory().get(),
+            serde_json::from_value::<Settings>(serde_json::json!({
+                "language": "zh-neko",
+                "customBackgroundImage": "existing.png"
+            })).unwrap(),
+        ] {
+            assert!(!settings.audio_enabled);
+            assert!(!settings.disable_background_video);
+            assert!(settings.custom_background_video.is_none());
+        }
     }
+
+    #[test]
+    fn settings_round_trip_preserves_local_and_media_preferences() {
+        let store = Store::in_memory();
+        let mut settings = store.get();
+        settings.launch_on_startup = true;
+        settings.auto_start_service = true;
+        settings.keep_webview_on_tray = true;
+        settings.reduced_motion = true;
+        settings.prevent_sleep = true;
+        settings.audio_enabled = true;
+        settings.disable_background_video = true;
+        settings.accent_color = Some("#aabbcc".into());
+        settings.custom_background_image = Some("picture.png".into());
+        settings.custom_background_video = Some("video.webm".into());
+        settings.sources.download_source = crate::sources::DownloadSource::Github;
+        settings.sources.python_source = crate::sources::PythonSource::Nju;
+        settings.sources.nodejs_source = crate::sources::NodejsSource::Nju;
+        settings.sources.pypi_source = crate::sources::PypiSource::Ustc;
+        settings.sources.use_proxy = true;
+        settings.sources.proxy = Some("http://127.0.0.1:10809".into());
+        for language in ["zh-CN", "zh-TW", "zh-neko", "ja", "en"] {
+            settings.language = Some(language.into());
+            store.set(&settings).unwrap();
+            let value = serde_json::to_value(store.get()).unwrap();
+            assert_eq!(value, serde_json::to_value(&settings).unwrap());
+            assert_eq!(value["audioEnabled"], true);
+            assert_eq!(value["disableBackgroundVideo"], true);
+            assert_eq!(value["customBackgroundVideo"], "video.webm");
+            for key in ["updateChannel", "updateSource", "mirrorChyanCdk", "skipUpdate"] {
+                assert!(value.get(key).is_none());
+            }
+        }
+        // 关闭代理只改变开关，仍保留用户填写的地址。
+        settings.sources.use_proxy = false;
+        settings.audio_enabled = false;
+        settings.disable_background_video = false;
+        settings.custom_background_video = None;
+        store.set(&settings).unwrap();
+        assert_eq!(serde_json::to_value(store.get()).unwrap(), serde_json::to_value(settings).unwrap());
+    }
+
+    #[test]
+    fn saving_legacy_database_retains_media_keys_and_removes_obsolete_update_keys() {
+        let store = Store::in_memory();
+        {
+            let connection = store.connection.lock().unwrap();
+            for (key, value) in [
+                ("audioEnabled", "1"),
+                ("disableBackgroundVideo", "1"),
+                ("customBackgroundVideo", "backgrounds/background_video.mp4"),
+                ("customBackgroundImage", "backgrounds/background_image.png"),
+                ("updateChannel", "obsolete"),
+                ("updateSource", "obsolete"),
+                ("skipUpdate", "1"),
+                ("useMirrorChyan", "1"),
+                ("mirrorChyanCdk", "obsolete-test-value"),
+            ] {
+                connection.execute("INSERT INTO settings (key,value) VALUES (?1,?2)", [key, value]).unwrap();
+            }
+        }
+        let settings = store.get();
+        assert!(settings.audio_enabled);
+        assert!(settings.disable_background_video);
+        assert_eq!(settings.custom_background_video.as_deref(), Some("backgrounds/background_video.mp4"));
+        store.set(&settings).unwrap();
+        assert_eq!(serde_json::to_value(store.get()).unwrap(), serde_json::to_value(&settings).unwrap());
+        let connection = store.connection.lock().unwrap();
+        for key in ["audioEnabled", "disableBackgroundVideo", "customBackgroundVideo"] {
+            let count: u32 = connection.query_row("SELECT COUNT(*) FROM settings WHERE key=?1", [key], |row| row.get(0)).unwrap();
+            assert_eq!(count, 1, "missing media key: {key}");
+        }
+        let obsolete: u32 = connection.query_row("SELECT COUNT(*) FROM settings WHERE key IN ('skipUpdate','updateChannel','updateSource','useMirrorChyan','mirrorChyanCdk')", [], |row| row.get(0)).unwrap();
+        assert_eq!(obsolete, 0);
+    }
+
     #[test]
     fn sources_round_trip_and_reject_unrecognized_urls() {
         let store = Store::in_memory();
@@ -217,17 +373,126 @@ mod tests {
         value["pythonSource"] = "https://example.com/runtime".into();
         assert!(serde_json::from_value::<Settings>(value).is_err());
     }
+
     #[test]
-    fn replacing_image_keeps_previous_file_on_failure() {
+    fn media_import_accepts_picker_formats_and_rejects_other_kinds_and_extensions() {
         let root = tempfile::tempdir().unwrap();
-        let source = root.path().join("selected.png");
-        let destination = root.path().join("backgrounds/image.png");
-        std::fs::write(&source, b"image one").unwrap();
-        copy_background_file(&source, &destination).unwrap();
-        assert!(copy_background_file(&root.path().join("missing.png"), &destination).is_err());
-        assert_eq!(std::fs::read(&destination).unwrap(), b"image one");
-        std::fs::write(&source, b"image two").unwrap();
-        copy_background_file(&source, &destination).unwrap();
-        assert_eq!(std::fs::read(&destination).unwrap(), b"image two");
+        let directory = root.path().join("backgrounds");
+        for (kind, extensions) in [
+            (BackgroundKind::Image, &["png", "jpg", "jpeg", "webp", "gif", "bmp", "avif"][..]),
+            (BackgroundKind::Video, &["mp4", "webm", "m4v", "mov", "ogv"][..]),
+        ] {
+            for extension in extensions {
+                let source = root.path().join(format!("selected.{}", extension.to_ascii_uppercase()));
+                std::fs::write(&source, b"format fixture").unwrap();
+                let destination = import_background_file(Some(&source), kind, &directory).unwrap().unwrap();
+                assert_eq!(destination.extension().and_then(|value| value.to_str()), Some(*extension));
+                assert_eq!(std::fs::read(destination).unwrap(), b"format fixture");
+            }
+        }
+        assert!(BackgroundKind::parse("audio").is_err());
+        let image = root.path().join("selected.png");
+        std::fs::write(&image, b"image").unwrap();
+        assert!(import_background_file(Some(&image), BackgroundKind::Video, &directory).is_err());
+        let video = root.path().join("selected.avi");
+        std::fs::write(&video, b"unsupported container").unwrap();
+        assert!(import_background_file(Some(&video), BackgroundKind::Video, &directory).is_err());
+    }
+
+    #[test]
+    fn cancelled_and_failed_imports_preserve_previous_backgrounds() {
+        let root = tempfile::tempdir().unwrap();
+        let directory = root.path().join("backgrounds");
+        assert!(import_background_file(None, BackgroundKind::Video, &directory).unwrap().is_none());
+        assert!(!directory.exists());
+        for (kind, extension) in [(BackgroundKind::Image, "png"), (BackgroundKind::Video, "mp4")] {
+            let source = root.path().join(format!("selected.{extension}"));
+            std::fs::write(&source, b"original media").unwrap();
+            let previous = import_background_file(Some(&source), kind, &directory).unwrap().unwrap();
+            let entries = std::fs::read_dir(&directory).unwrap().count();
+            assert!(import_background_file(None, kind, &directory).unwrap().is_none());
+            assert!(import_background_file(Some(&root.path().join(format!("missing.{extension}"))), kind, &directory).is_err());
+            // 注入已读到部分字节后的错误，确保临时文件不会作为半成品留在目录。
+            struct FailingReader(bool);
+            impl Read for FailingReader {
+                fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+                    if !self.0 {
+                        self.0 = true;
+                        buffer[..4].copy_from_slice(b"part");
+                        Ok(4)
+                    } else {
+                        Err(std::io::Error::other("injected read failure"))
+                    }
+                }
+            }
+            assert!(copy_background_file(&mut FailingReader(false), kind, extension, &directory).is_err());
+            assert_eq!(std::fs::read(&previous).unwrap(), b"original media");
+            assert_eq!(std::fs::read_dir(&directory).unwrap().count(), entries);
+        }
+    }
+
+    #[test]
+    fn selecting_same_video_reuses_path_and_changed_content_gets_a_new_path() {
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("selected.mp4");
+        let directory = root.path().join("backgrounds");
+        std::fs::write(&source, b"first video").unwrap();
+        let first = import_background_file(Some(&source), BackgroundKind::Video, &directory).unwrap().unwrap();
+        let duplicate = import_background_file(Some(&source), BackgroundKind::Video, &directory).unwrap().unwrap();
+        assert_eq!(first, duplicate);
+        let same_file = import_background_file(Some(&first), BackgroundKind::Video, &directory).unwrap().unwrap();
+        assert_eq!(first, same_file);
+        assert_eq!(std::fs::read_dir(&directory).unwrap().count(), 1);
+        std::fs::write(&source, b"replacement video").unwrap();
+        let replacement = import_background_file(Some(&source), BackgroundKind::Video, &directory).unwrap().unwrap();
+        assert_ne!(first, replacement);
+        assert_eq!(std::fs::read(&first).unwrap(), b"first video");
+        assert_eq!(std::fs::read(&replacement).unwrap(), b"replacement video");
+    }
+
+    #[test]
+    fn destination_failures_preserve_existing_files_and_remove_temporary_copies() {
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("selected.mp4");
+        let directory = root.path().join("backgrounds");
+        std::fs::write(&source, b"first video").unwrap();
+        let previous = import_background_file(Some(&source), BackgroundKind::Video, &directory).unwrap().unwrap();
+        std::fs::write(&source, b"second video").unwrap();
+        let blocked = directory.join(format!("background_video_{:x}.mp4", Sha256::digest(b"second video")));
+        std::fs::create_dir(&blocked).unwrap();
+        assert!(import_background_file(Some(&source), BackgroundKind::Video, &directory).is_err());
+        assert_eq!(std::fs::read(&previous).unwrap(), b"first video");
+        assert!(blocked.is_dir());
+        assert_eq!(std::fs::read_dir(&directory).unwrap().count(), 2);
+        let invalid_directory = root.path().join("file-instead-of-directory");
+        std::fs::write(&invalid_directory, b"existing file").unwrap();
+        assert!(import_background_file(Some(&source), BackgroundKind::Video, &invalid_directory).is_err());
+        assert_eq!(std::fs::read(&invalid_directory).unwrap(), b"existing file");
+    }
+
+    #[test]
+    fn failed_settings_save_keeps_previous_video_and_local_preferences() {
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("selected.mp4");
+        let directory = root.path().join("backgrounds");
+        std::fs::write(&source, b"first video").unwrap();
+        let first = import_background_file(Some(&source), BackgroundKind::Video, &directory).unwrap().unwrap();
+        let store = Store::in_memory();
+        let mut settings = store.get();
+        settings.custom_background_video = Some(first.to_string_lossy().into_owned());
+        settings.prevent_sleep = true;
+        settings.sources.nodejs_source = crate::sources::NodejsSource::Nju;
+        store.set(&settings).unwrap();
+        let previous = serde_json::to_value(store.get()).unwrap();
+        std::fs::write(&source, b"replacement video").unwrap();
+        let replacement = import_background_file(Some(&source), BackgroundKind::Video, &directory).unwrap().unwrap();
+        settings.custom_background_video = Some(replacement.to_string_lossy().into_owned());
+        settings.audio_enabled = true;
+        settings.prevent_sleep = false;
+        settings.sources.proxy = Some("file:///invalid-proxy".into());
+        assert!(store.set(&settings).is_err());
+        assert_eq!(serde_json::to_value(store.get()).unwrap(), previous);
+        assert_eq!(std::fs::read(&first).unwrap(), b"first video");
+        assert_eq!(std::fs::read(&replacement).unwrap(), b"replacement video");
     }
 }

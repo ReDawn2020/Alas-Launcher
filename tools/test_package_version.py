@@ -13,12 +13,17 @@ from pathlib import Path
 
 
 WORKFLOW = Path(__file__).resolve().parents[1] / '.github/workflows/package.yml'
-VERSION_STEP = WORKFLOW.read_text(encoding='utf-8').split(
-    '      - name: Prepare version from tag or input\n', 1
-)[1].split('      - name:', 1)[0]
-VERSION_SCRIPT = textwrap.dedent(VERSION_STEP.split('        run: |\n', 1)[1])
+# 本地 Alas 适配版已移除上游金丝雀打包流程；保留这些测试供历史流程参考，
+# 缺少对应步骤时明确跳过，不能在 unittest discovery 导入阶段抛 IndexError。
+VERSION_STEP_MARKER = '      - name: Prepare version from tag or input\n'
+WORKFLOW_TEXT = WORKFLOW.read_text(encoding='utf-8')
+VERSION_SCRIPT = None
+if VERSION_STEP_MARKER in WORKFLOW_TEXT:
+    VERSION_STEP = WORKFLOW_TEXT.split(VERSION_STEP_MARKER, 1)[1].split('      - name:', 1)[0]
+    VERSION_SCRIPT = textwrap.dedent(VERSION_STEP.split('        run: |\n', 1)[1])
 
 
+@unittest.skipIf(VERSION_SCRIPT is None, '本地 Alas 适配版已移除上游金丝雀版本准备流程')
 class PackageVersionTest(unittest.TestCase):
     def prepare(self, base, event='push', ref_type='branch', ref_name='main', version=''):
         with tempfile.TemporaryDirectory() as directory:

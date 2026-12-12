@@ -900,6 +900,9 @@ body {
     visibility: hidden;
   }
 }
+:global(html.reduced-motion) .background {
+  visibility: hidden;
+}
 
 .settingsContent {
   max-height: min(560px, calc(100dvh - 160px));

@@ -4,10 +4,10 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { TrayMenu } from "./TrayMenu";
 
 const bridge = vi.hoisted(() => ({
-  native: false,
+  native: true,
   instances: [] as { name: string; status: string }[],
   command: vi.fn(async (name: string) => {
-    if (name === "tray_instances") return bridge.instances;
+    if (name === "tray_menu_ready") return { locale: "zh-CN", reducedMotion: false, instances: bridge.instances };
     if (name === "settings_get") return { reducedMotion: false };
     return undefined;
   }),
@@ -18,6 +18,7 @@ const bridge = vi.hoisted(() => ({
     repositoryConfigured: true,
   })),
 }));
+vi.mock("@tauri-apps/api/event", () => ({ listen: vi.fn(async () => () => {}) }));
 vi.mock("./bridge", () => ({
   native: bridge.native,
   command: bridge.command,

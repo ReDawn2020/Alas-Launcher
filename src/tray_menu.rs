@@ -1,54 +1,50 @@
-//! 托盘右键自绘弹窗菜单：贴着托盘图标弹出的无边框透明小窗口。
+//! Windows 使用明石源的 Fluent 自绘托盘菜单，macOS 保留原生菜单。
 //!
-//! Windows 的托盘右键菜单是 Win32 原生 HMENU，由系统绘制、无法自定义
-//! 样式（Chrome/QQ NT 均以自绘窗口绕开）。因此 Windows 不再给托盘挂
-//! 原生菜单：右键直接显示本窗口，加载 React 的 `?view=tray` 路由渲染
-//! Fluent 风格菜单；macOS 原生 NSMenu 外观即系统样式，继续用原生菜单。
-//!
-//! 窗口随启动器预建并隐藏，点击托盘时按 DPI 换算、贴着指针上方定位；
-//! 失焦即收起（见 launcher.rs 的 RunEvent::WindowEvent），短时间内再次
-//! 右键视为“再点一次收起”。IPC 经 capabilities/tray-menu.json 最小授权，
-//! 命令内还保留调用方标签的防御性校验。
+//! 自绘窗口先隐藏加载，React 就绪后才显示；实例状态在后台刷新并缓存，
+//! 弹出和调整尺寸不访问后端。失焦、Esc 和菜单动作都会收起窗口。
 use crate::control_api;
-use crate::windows::{hide_window, show_launcher_home, toggle_main_window_visibility};
+use crate::windows::{
+    hide_launcher_home, hide_window, show_launcher_home, toggle_main_window_visibility,
+};
+#[cfg(windows)]
+use crate::windows::reveal_window;
 use rust_i18n::t;
 use std::sync::Arc;
+#[cfg(any(windows, target_os = "macos"))]
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Mutex,
+};
 use tauri::{Emitter, Manager, State, WebviewWindow};
 use tracing::{debug, warn};
 #[cfg(windows)]
 use {
     anyhow::Context as _,
-    std::{
-        sync::Mutex,
-        time::{Duration, Instant},
-    },
+    std::time::{Duration, Instant},
     tauri::{WebviewUrl, WebviewWindowBuilder},
 };
 
-/// 托盘弹窗菜单窗口的 label（capabilities 与前端路由均按此识别）。
+/// 自绘托盘窗口 label，与 capability 和前端路由一致。
 pub(crate) const TRAY_MENU_LABEL: &str = "tray_menu";
 
-/// 弹窗逻辑尺寸（CSS 像素），需与 frontend 的 trayMenu.module.css 一致：
-/// 外圈 8px 留给 CSS 阴影，菜单本体 236×125（3 项 + 分隔线 + 内边距）。
 #[cfg(windows)]
 const TRAY_MENU_LOGICAL_SIZE: (f64, f64) = (252.0, 141.0);
-
-/// 两次右键间隔小于该时长且弹窗可见时，视为“再点一次收起”。
 #[cfg(windows)]
 const RECLICK_CLOSE: Duration = Duration::from_millis(450);
-
-/// 弹窗高度（CSS 像素）：外圈 16 + 内边距 8 + 36px/项 + 9px/分隔线。
-/// 无实例时保留原三项布局；有实例时多出实例项、全部启停两项和两条分隔线。
 #[cfg(windows)]
+const PENDING_OPEN_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// 与 trayMenu.module.css 的行高、分隔线和阴影边距一致。
+#[cfg(any(windows, test))]
 fn menu_height(instance_count: usize) -> f64 {
     if instance_count == 0 {
-        TRAY_MENU_LOGICAL_SIZE.1
+        141.0
     } else {
         16.0 + 8.0 + 36.0 * (5 + instance_count) as f64 + 9.0 * 3.0
     }
 }
 
-/// 托盘菜单动作：原生菜单（macOS）与 Windows 自绘弹窗共用同一套逻辑。
+/// 原生菜单与兼容的自绘托盘页面共用动作逻辑。
 pub(crate) fn handle_tray_menu_action(app: &tauri::AppHandle, id: &str) {
     let controller = app.state::<Arc<crate::launcher::Launcher>>();
     match id {
@@ -58,6 +54,14 @@ pub(crate) fn handle_tray_menu_action(app: &tauri::AppHandle, id: &str) {
         "toggle" => {
             if controller.snapshot().backend_running {
                 toggle_main_window_visibility(app, controller.port(), controller.recreate());
+            } else if let Some(window) = app.get_webview_window("launcher") {
+                if window.is_visible().unwrap_or(false) && !window.is_minimized().unwrap_or(false) {
+                    hide_launcher_home(app);
+                    #[cfg(target_os = "macos")]
+                    crate::windows::set_macos_activation_policy(app, false);
+                } else {
+                    let _ = show_launcher_home(app);
+                }
             } else {
                 let _ = show_launcher_home(app);
             }
@@ -71,44 +75,63 @@ pub(crate) fn handle_tray_menu_action(app: &tauri::AppHandle, id: &str) {
             }
         }
         id if id.starts_with("scheduler:") => {
-            if !controller.snapshot().backend_running {
+            let view = controller.snapshot();
+            if !view.backend_running {
                 return;
             }
-            let port = controller.port();
-            let outcome: anyhow::Result<Vec<(String, String)>> = match id {
-                "scheduler:start-all" => control_api::set_all(port, true).map(|r| r.failed),
-                "scheduler:stop-all" => control_api::set_all(port, false).map(|r| r.failed),
-                _ => {
-                    let (instance, start) = match id.strip_prefix("scheduler:start:") {
-                        Some(name) => (name, true),
-                        None => match id.strip_prefix("scheduler:stop:") {
-                            Some(name) => (name, false),
-                            None => return,
-                        },
-                    };
-                    control_api::set_scheduler(port, instance, start).map(|_| Vec::new())
+            let controller = controller.inner().clone();
+            let app = app.clone();
+            let id = id.to_owned();
+            // 控制通道可能等待超时或逐个启停实例，不能阻塞系统菜单所在的 UI 线程。
+            std::thread::spawn(move || {
+                // 互斥覆盖整个列表查询和批量执行；后续“全部停止”必须看到
+                // 前一个“全部启动”结束后的状态，不能与其交错使用旧快照。
+                #[cfg(any(windows, target_os = "macos"))]
+                let tray_state = app.state::<TrayMenuState>();
+                #[cfg(any(windows, target_os = "macos"))]
+                let _action = tray_state.scheduler_actions.lock().unwrap_or_else(|p| p.into_inner());
+                let current = controller.snapshot();
+                if !current.backend_running || current.task_id != view.task_id {
+                    return;
                 }
-            };
-            match outcome {
-                Ok(failed) if failed.is_empty() => {
-                    debug!("Tray scheduler action succeeded: {id}");
+                let port = controller.port();
+                let outcome: anyhow::Result<Vec<(String, String)>> = match id.as_str() {
+                    "scheduler:start-all" => control_api::set_all(port, true).map(|r| r.failed),
+                    "scheduler:stop-all" => control_api::set_all(port, false).map(|r| r.failed),
+                    _ => {
+                        let (instance, start) = match id.strip_prefix("scheduler:start:") {
+                            Some(name) => (name, true),
+                            None => match id.strip_prefix("scheduler:stop:") {
+                                Some(name) => (name, false),
+                                None => return,
+                            },
+                        };
+                        control_api::set_scheduler(port, instance, start).map(|_| Vec::new())
+                    }
+                };
+                match outcome {
+                    Ok(failed) if failed.is_empty() => {
+                        debug!("Tray scheduler action succeeded: {id}");
+                    }
+                    Ok(failed) => {
+                        let detail = failed
+                            .iter()
+                            .map(|(name, error)| format!("{name}: {error}"))
+                            .collect::<Vec<_>>()
+                            .join("; ");
+                        notify_failure(&app, &detail);
+                    }
+                    Err(error) => notify_failure(&app, &format!("{error:#}")),
                 }
-                Ok(failed) => {
-                    let detail = failed
-                        .iter()
-                        .map(|(name, error)| format!("{name}: {error}"))
-                        .collect::<Vec<_>>()
-                        .join("; ");
-                    notify_failure(app, &detail);
-                }
-                Err(error) => notify_failure(app, &format!("{error:#}")),
-            }
+                #[cfg(any(windows, target_os = "macos"))]
+                refresh_tray_instances(&app);
+            });
         }
         _ => {}
     }
 }
 
-/// 调度器操作失败时用原生通知反馈；托盘弹窗点完即收起，无处显示行内错误。
+/// 调度器操作失败时用原生通知反馈；菜单点完即收起，无处显示行内错误。
 fn notify_failure(app: &tauri::AppHandle, error: &str) {
     use tauri_plugin_notification::NotificationExt;
     let message = t!("tray.scheduler_failed", error = error).to_string();
@@ -123,38 +146,114 @@ fn notify_failure(app: &tauri::AppHandle, error: &str) {
     }
 }
 
-/// 隐藏托盘弹窗菜单窗口（失焦、Esc、菜单动作后调用）。
+/// 失焦、Esc、菜单动作都取消尚未完成的弹出请求。
 pub(crate) fn hide_tray_menu_window(app: &tauri::AppHandle) {
+    debug!("Hiding tray popup");
+    #[cfg(windows)]
+    {
+        let state = app.state::<TrayMenuState>();
+        let mut popup = state.popup.lock().unwrap_or_else(|p| p.into_inner());
+        if popup.anchor.is_some() || popup.pending.is_some() {
+            popup.last_hidden = Some(Instant::now());
+        }
+        popup.anchor = None;
+        popup.pending = None;
+    }
     if let Some(window) = app.get_webview_window(TRAY_MENU_LABEL) {
         let _ = hide_window(&window);
     }
 }
 
-/// 托盘弹窗菜单动作（?view=tray 前端点击菜单项时调用）。
 #[tauri::command]
 pub(crate) fn tray_menu_action(window: WebviewWindow, id: String) -> Result<(), String> {
     authorize_tray_menu(&window)?;
-    handle_tray_menu_action(window.app_handle(), &id);
-    // 动作可能前置主窗口或退出应用；无论哪种都先收起弹窗。
+    // 先收起菜单，避免后续窗口恢复被失焦回调干扰。
     hide_tray_menu_window(window.app_handle());
+    handle_tray_menu_action(window.app_handle(), &id);
     Ok(())
 }
 
-/// 读取后端实例列表供托盘弹窗渲染调度器菜单项。
-/// 后端未运行时返回空列表，菜单只显示基础项。
+/// 自绘菜单只读缓存；后端查询由后台刷新负责，避免 UI 线程等待超时。
 #[tauri::command]
 pub(crate) fn tray_instances(
     window: WebviewWindow,
     controller: State<'_, Arc<crate::launcher::Launcher>>,
 ) -> Result<Vec<control_api::InstanceInfo>, String> {
     authorize_tray_menu(&window)?;
-    if !controller.snapshot().backend_running {
-        return Ok(Vec::new());
+    #[cfg(any(windows, target_os = "macos"))]
+    {
+        let view = controller.snapshot();
+        let state = window.state::<TrayMenuState>();
+        let cache = state.instances.lock().unwrap_or_else(|p| p.into_inner());
+        Ok(cache.for_session(view.task_id, view.backend_running).to_vec())
     }
-    control_api::instances(controller.port()).map_err(|e| format!("{e:#}"))
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        let _ = controller;
+        Ok(Vec::new())
+    }
 }
 
-/// 收起托盘弹窗菜单（前端按 Esc 时调用）。
+#[derive(Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct TrayView {
+    locale: String,
+    reduced_motion: bool,
+    instances: Vec<control_api::InstanceInfo>,
+}
+
+fn tray_view(app: &tauri::AppHandle) -> TrayView {
+    let settings = app.state::<Arc<crate::settings::Store>>().get();
+    #[cfg(any(windows, target_os = "macos"))]
+    let instances = {
+        let view = app.state::<Arc<crate::launcher::Launcher>>().snapshot();
+        let state = app.state::<TrayMenuState>();
+        let cache = state.instances.lock().unwrap_or_else(|p| p.into_inner());
+        cache.for_session(view.task_id, view.backend_running).to_vec()
+    };
+    #[cfg(not(any(windows, target_os = "macos")))]
+    let instances = Vec::new();
+    TrayView {
+        locale: rust_i18n::locale().to_string(),
+        reduced_motion: settings.reduced_motion,
+        instances,
+    }
+}
+
+/// React 提交菜单并订阅更新后才确认就绪，冷启动时不会露出透明空窗。
+#[tauri::command]
+pub(crate) fn tray_menu_ready(window: WebviewWindow) -> Result<TrayView, String> {
+    authorize_tray_menu(&window)?;
+    #[cfg(windows)]
+    {
+        let app = window.app_handle();
+        let has_pending = {
+            let state = app.state::<TrayMenuState>();
+            let mut popup = state.popup.lock().unwrap_or_else(|p| p.into_inner());
+            popup.ready = true;
+            popup.pending.is_some()
+        };
+        if has_pending {
+            let app = app.clone();
+            let handle = app.clone();
+            handle.run_on_main_thread(move || {
+                let pending = app.state::<TrayMenuState>().popup
+                    .lock().unwrap_or_else(|p| p.into_inner()).pending.take();
+                if let Some((anchor, requested, foreground)) = pending {
+                    // 菜单尚未显示时不会收到失焦事件；用户已切走则放弃迟到请求。
+                    let current = unsafe { winapi::um::winuser::GetForegroundWindow() } as isize;
+                    if requested.elapsed() < PENDING_OPEN_TIMEOUT && current == foreground {
+                        if let Err(error) = open_tray_menu_popup(&app, anchor) {
+                            warn!("Failed to show ready tray menu: {error:#}");
+                        }
+                    }
+                }
+            }).map_err(|e| e.to_string())?;
+        }
+    }
+    Ok(tray_view(window.app_handle()))
+}
+
 #[tauri::command]
 pub(crate) fn tray_menu_hide(window: WebviewWindow) -> Result<(), String> {
     authorize_tray_menu(&window)?;
@@ -162,7 +261,7 @@ pub(crate) fn tray_menu_hide(window: WebviewWindow) -> Result<(), String> {
     Ok(())
 }
 
-/// 弹窗命令的防御性校验：ACL 已限定 tray_menu 窗口，这里再查一次标签。
+/// ACL 已限定 tray_menu 窗口，这里再查一次标签。
 fn authorize_tray_menu(window: &WebviewWindow) -> Result<(), String> {
     if window.label() != TRAY_MENU_LABEL {
         warn!(
@@ -174,97 +273,141 @@ fn authorize_tray_menu(window: &WebviewWindow) -> Result<(), String> {
     Ok(())
 }
 
-/// macOS 原生菜单：后端运行时追加各实例的启停项和全部启停项。
-/// action id 与 Windows 弹窗共用同一套 `scheduler:*` 分发逻辑。
+#[cfg(any(windows, target_os = "macos", test))]
+#[derive(Default)]
+struct CachedInstances {
+    task_id: u64,
+    items: Vec<control_api::InstanceInfo>,
+}
+
+#[cfg(any(windows, target_os = "macos", test))]
+impl CachedInstances {
+    fn for_session(&self, task_id: u64, backend_running: bool) -> &[control_api::InstanceInfo] {
+        if backend_running && self.task_id == task_id {
+            &self.items
+        } else {
+            &[]
+        }
+    }
+}
+
+#[cfg(windows)]
+#[derive(Default)]
+struct PopupState {
+    ready: bool,
+    pending: Option<(tauri::PhysicalPosition<f64>, Instant, isize)>,
+    anchor: Option<tauri::PhysicalPosition<f64>>,
+    last_hidden: Option<Instant>,
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+#[derive(Default)]
+pub(crate) struct TrayMenuState {
+    instances: Mutex<CachedInstances>,
+    scheduler_actions: Mutex<()>,
+    refreshing: AtomicBool,
+    refresh_pending: AtomicBool,
+    #[cfg(windows)]
+    popup: Mutex<PopupState>,
+}
+
+/// None 为分隔线。基础项始终存在，实例列表仅在两者之间追加调度器操作。
+#[cfg(any(target_os = "macos", test))]
+fn menu_entries(instances: &[control_api::InstanceInfo]) -> Vec<Option<(String, String)>> {
+    let mut entries = vec![
+        Some(("home".into(), t!("launcher.home").to_string())),
+        Some(("toggle".into(), t!("tray.toggle_visibility").to_string())),
+    ];
+    if !instances.is_empty() {
+        entries.push(None);
+        for item in instances {
+            let (action, status) = if item.status == "running" {
+                ("stop", t!("launcher.scheduler_running"))
+            } else {
+                ("start", t!("launcher.scheduler_stopped"))
+            };
+            entries.push(Some((
+                format!("scheduler:{action}:{}", item.name),
+                format!("{} · {status}", item.name),
+            )));
+        }
+        entries.extend([
+            None,
+            Some((
+                "scheduler:start-all".into(),
+                t!("launcher.scheduler_start_all").to_string(),
+            )),
+            Some((
+                "scheduler:stop-all".into(),
+                t!("launcher.scheduler_stop_all").to_string(),
+            )),
+        ]);
+    }
+    entries.extend([None, Some(("quit".into(), t!("tray.quit").to_string()))]);
+    entries
+}
+
+/// macOS 使用原生菜单；构建只读缓存，不访问后端。
 #[cfg(target_os = "macos")]
 pub(crate) fn native_menu(
     app: &tauri::AppHandle,
 ) -> tauri::Result<tauri::menu::Menu<tauri::Wry>> {
     use tauri::menu::{MenuBuilder, MenuItemBuilder};
 
-    let home = MenuItemBuilder::new(t!("launcher.home"))
-        .id("home")
-        .build(app)?;
-    let toggle = MenuItemBuilder::new(t!("tray.toggle_visibility"))
-        .id("toggle")
-        .build(app)?;
-    let quit = MenuItemBuilder::new(t!("tray.quit"))
-        .id("quit")
-        .build(app)?;
-    let mut builder = MenuBuilder::new(app).item(&home).item(&toggle);
-
-    let controller = app.state::<Arc<crate::launcher::Launcher>>();
-    if controller.snapshot().backend_running {
-        if let Ok(instances) = control_api::instances(controller.port()) {
-            if !instances.is_empty() {
-                builder = builder.separator();
-                for item in &instances {
-                    let (id, label) = if item.running() {
-                        (
-                            format!("scheduler:stop:{}", item.name),
-                            format!("{} · {}", item.name, t!("launcher.scheduler_running")),
-                        )
-                    } else {
-                        (
-                            format!("scheduler:start:{}", item.name),
-                            format!("{} · {}", item.name, t!("launcher.scheduler_stopped")),
-                        )
-                    };
-                    let entry = MenuItemBuilder::new(label).id(id).build(app)?;
-                    builder = builder.item(&entry);
-                }
-                let start_all = MenuItemBuilder::new(t!("launcher.scheduler_start_all"))
-                    .id("scheduler:start-all")
-                    .build(app)?;
-                let stop_all = MenuItemBuilder::new(t!("launcher.scheduler_stop_all"))
-                    .id("scheduler:stop-all")
-                    .build(app)?;
-                builder = builder.separator().item(&start_all).item(&stop_all);
-            }
-        }
+    let view = app.state::<Arc<crate::launcher::Launcher>>().snapshot();
+    let state = app.state::<TrayMenuState>();
+    let entries = {
+        let cache = state.instances.lock().unwrap_or_else(|p| p.into_inner());
+        menu_entries(cache.for_session(view.task_id, view.backend_running))
+    };
+    let mut builder = MenuBuilder::new(app);
+    for entry in entries {
+        builder = match entry {
+            Some((id, label)) => builder.item(&MenuItemBuilder::new(label).id(id).build(app)?),
+            None => builder.separator(),
+        };
     }
-    builder.separator().item(&quit).build()
+    builder.build()
 }
 
-/// 托盘左键即将展示菜单前重建，保证实例列表与运行状态是最新的。
+/// macOS 展示前从缓存更新原生菜单。
 #[cfg(target_os = "macos")]
 pub(crate) fn refresh_tray_menu(app: &tauri::AppHandle) {
     match native_menu(app) {
         Ok(menu) => {
             if let Some(tray) = app.tray_by_id("main-tray") {
                 if let Err(error) = tray.set_menu(Some(menu)) {
-                    warn!("Failed to refresh macOS tray menu: {error}");
+                    warn!("Failed to refresh native tray menu: {error}");
                 }
             }
         }
-        Err(error) => warn!("Failed to build macOS tray menu: {error}"),
+        Err(error) => warn!("Failed to build native tray menu: {error}"),
     }
 }
 
-/// 记录上次弹出时间，实现“再次右键收起”。
-#[cfg(windows)]
-#[derive(Default)]
-pub(crate) struct TrayMenuState {
-    last_shown: Mutex<Option<Instant>>,
+/// 在主线程提交 macOS 的新缓存，不依赖下一次点击才更新。
+#[cfg(target_os = "macos")]
+fn refresh_cached_native_menu(app: &tauri::AppHandle) {
+    let app = app.clone();
+    let handle = app.clone();
+    let _ = handle.run_on_main_thread(move || refresh_tray_menu(&app));
 }
 
-/// 取回（或创建）隐藏的托盘弹窗窗口。
+/// 预建隐藏的 Fluent 菜单窗口。无权限访问外部页面或管理设置。
 #[cfg(windows)]
 pub(crate) fn ensure_tray_menu_window(app: &tauri::AppHandle) -> tauri::Result<WebviewWindow> {
     if let Some(window) = app.get_webview_window(TRAY_MENU_LABEL) {
         return Ok(window);
     }
-    let (width, height) = TRAY_MENU_LOGICAL_SIZE;
-    let builder = WebviewWindowBuilder::new(
+    app.state::<TrayMenuState>().popup.lock().unwrap_or_else(|p| p.into_inner()).ready = false;
+    WebviewWindowBuilder::new(
         app,
         TRAY_MENU_LABEL,
-        // 用 query 而非 hash 标记弹窗路由：Tauri 拼接 devUrl/dist 基址时
-        // query 可靠保留（hash 实测会被丢弃导致白屏），与连接错误弹窗一致。
         WebviewUrl::App("index.html?view=tray".into()),
     )
-    .title("AzurPilot")
+    .title("ALAS++ Tray")
     .user_agent(crate::WEBVIEW_USER_AGENT)
-    .inner_size(width, height)
+    .inner_size(TRAY_MENU_LOGICAL_SIZE.0, TRAY_MENU_LOGICAL_SIZE.1)
     .resizable(false)
     .maximizable(false)
     .minimizable(false)
@@ -273,87 +416,225 @@ pub(crate) fn ensure_tray_menu_window(app: &tauri::AppHandle) -> tauri::Result<W
     .skip_taskbar(true)
     .visible(false)
     .focused(false)
-    // 与 tauri.conf.json / native_dialog.rs 保持一致：禁用系统代理等
-    // 参数，避免系统代理拦截本地页面导致白屏。
     .additional_browser_args(
         "--enable-features=msWebView2EnableDraggableRegions --disable-features=ElasticOverscroll,msWebOOUI,msPdfOOUI,msSmartScreenProtection --no-proxy-server --autoplay-policy=no-user-gesture-required",
     )
-    // 透明背景关掉系统阴影，圆角与投影交给 CSS 自绘。
     .transparent(true)
-    .shadow(false);
-    builder.build()
+    .shadow(false)
+    .build()
 }
 
-/// 在托盘图标旁显示（或收起）自绘菜单弹窗。
+/// 使用同一缓存快照渲染与定尺寸；窗口受工作区限制，长实例列表由前端滚动。
 #[cfg(windows)]
-pub(crate) fn show_tray_menu_popup(
+fn update_tray_popup(
     app: &tauri::AppHandle,
-    cursor: tauri::PhysicalPosition<f64>,
+    window: &WebviewWindow,
+    anchor: tauri::PhysicalPosition<f64>,
+    opening: bool,
 ) -> anyhow::Result<()> {
+    let view = tray_view(app);
+    let monitor = app.monitor_from_point(anchor.x, anchor.y)?
+        .or_else(|| app.primary_monitor().ok().flatten());
+    let scale = monitor.as_ref().map(|m| m.scale_factor()).unwrap_or(1.0);
+    let gap = (8.0 * scale).round() as i32;
+    let mut width = (TRAY_MENU_LOGICAL_SIZE.0 * scale).round() as u32;
+    let mut height = (menu_height(view.instances.len()) * scale).round() as u32;
+    let mut x = anchor.x.round() as i32 - gap;
+    let mut y = anchor.y.round() as i32 - height as i32 - gap;
+    if let Some(monitor) = monitor {
+        let area = monitor.work_area();
+        let left = area.position.x;
+        let top = area.position.y;
+        let right = left + area.size.width as i32;
+        let bottom = top + area.size.height as i32;
+        width = width.min((area.size.width as i32 - 2 * gap).max(1) as u32);
+        height = height.min((area.size.height as i32 - 2 * gap).max(1) as u32);
+        x = x.clamp(left + gap, (right - width as i32 - gap).max(left + gap));
+        y = anchor.y.round() as i32 - height as i32 - gap;
+        if y < top + gap {
+            y = anchor.y.round() as i32 + gap;
+        }
+        y = y.clamp(top + gap, (bottom - height as i32 - gap).max(top + gap));
+    }
+    window.set_size(tauri::PhysicalSize::new(width, height)).context("resize tray menu")?;
+    window.set_position(tauri::PhysicalPosition::new(x, y)).context("position tray menu")?;
+    let payload = serde_json::json!({
+        "locale": view.locale,
+        "reducedMotion": view.reduced_motion,
+        "instances": view.instances,
+        "opening": opening,
+    });
+    window.emit("tray-menu://show", payload).context("render tray menu")?;
+    Ok(())
+}
+
+#[cfg(windows)]
+fn open_tray_menu_popup(app: &tauri::AppHandle, anchor: tauri::PhysicalPosition<f64>) -> anyhow::Result<()> {
     let window = ensure_tray_menu_window(app)?;
-    // 短时间内再次右键：收起已显示的弹窗。
+    update_tray_popup(app, &window, anchor, true)?;
+    reveal_window(&window).context("show tray menu")?;
+    app.state::<TrayMenuState>().popup.lock().unwrap_or_else(|p| p.into_inner()).anchor = Some(anchor);
+    Ok(())
+}
+
+/// 右键再次点击收起；冷启动的请求等 React 就绪后再显示，收起会取消请求。
+#[cfg(windows)]
+pub(crate) fn show_tray_menu_popup(app: &tauri::AppHandle, anchor: tauri::PhysicalPosition<f64>) -> anyhow::Result<()> {
+    let window = ensure_tray_menu_window(app)?;
+    let visible = window.is_visible().unwrap_or(false);
     let state = app.state::<TrayMenuState>();
-    {
-        let mut last = state.last_shown.lock().unwrap_or_else(|p| p.into_inner());
-        if let Some(shown) = *last {
-            if shown.elapsed() < RECLICK_CLOSE && window.is_visible().unwrap_or(false) {
-                hide_window(&window)?;
-                *last = None;
-                return Ok(());
+    let mut popup = state.popup.lock().unwrap_or_else(|p| p.into_inner());
+    debug!(visible, ready = popup.ready, pending = popup.pending.is_some(), recently_hidden = popup.last_hidden.map(|last| last.elapsed().as_millis()), "Tray popup requested");
+    if visible || popup.pending.is_some() || popup.last_hidden.is_some_and(|last| last.elapsed() < RECLICK_CLOSE) {
+        popup.last_hidden = None;
+        drop(popup);
+        hide_tray_menu_window(app);
+        return Ok(());
+    }
+    if !popup.ready {
+        let foreground = unsafe { winapi::um::winuser::GetForegroundWindow() } as isize;
+        popup.pending = Some((anchor, Instant::now(), foreground));
+        return Ok(());
+    }
+    drop(popup);
+    open_tray_menu_popup(app, anchor)?;
+    refresh_tray_instances(app);
+    Ok(())
+}
+
+/// 查询结束只更新已打开的菜单，不会因迟到响应唤醒已收起的窗口。
+#[cfg(windows)]
+fn refresh_open_tray_popup(app: &tauri::AppHandle) {
+    let app = app.clone();
+    let handle = app.clone();
+    let _ = handle.run_on_main_thread(move || {
+        let anchor = app.state::<TrayMenuState>().popup.lock().unwrap_or_else(|p| p.into_inner()).anchor;
+        if let (Some(anchor), Some(window)) = (anchor, app.get_webview_window(TRAY_MENU_LABEL)) {
+            if window.is_visible().unwrap_or(false) {
+                if let Err(error) = update_tray_popup(&app, &window, anchor, false) {
+                    warn!("Failed to refresh open tray menu: {error:#}");
+                }
             }
         }
-        *last = Some(Instant::now());
-    }
-    // 按指针所在显示器换算物理尺寸；任务栏通常在底部，弹窗贴着指针
-    // 右上方弹出（对齐 QQ NT / 原生托盘习惯）：菜单左缘略偏左于指针、
-    // 向右延伸，越过屏幕右缘时整体左移夹回屏内；顶部任务栏则改到下方。
-    let monitor = app
-        .monitor_from_point(cursor.x, cursor.y)?
-        .or_else(|| app.primary_monitor().ok().flatten());
-    let scale = monitor
-        .as_ref()
-        .map(|monitor| monitor.scale_factor())
-        .unwrap_or(1.0);
-    // 先按当前实例数定尺寸再定位，避免前端异步渲染后窗口向下压住托盘图标。
+    });
+}
+
+/// 每次最多一条查询在后台执行；旧后端会话的响应不能覆盖新会话的实例列表。
+#[cfg(any(windows, target_os = "macos"))]
+pub(crate) fn refresh_tray_instances(app: &tauri::AppHandle) {
     let controller = app.state::<Arc<crate::launcher::Launcher>>();
-    let instance_count = if controller.snapshot().backend_running {
-        control_api::instances(controller.port()).unwrap_or_else(|error| {
-            warn!("Failed to load tray instances: {error:#}");
-            Vec::new()
-        }).len()
-    } else {
-        0
-    };
-    let (logical_width, _) = TRAY_MENU_LOGICAL_SIZE;
-    let physical = (
-        (logical_width * scale) as u32,
-        (menu_height(instance_count) * scale) as u32,
-    );
-    if window.inner_size().map(|size| (size.width, size.height)).ok() != Some(physical) {
-        window
-            .set_size(tauri::Size::Physical(tauri::PhysicalSize::new(
-                physical.0, physical.1,
-            )))
-            .context("resize tray menu")?;
+    let view = controller.snapshot();
+    let state = app.state::<TrayMenuState>();
+    if !view.backend_running {
+        state
+            .instances
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .items
+            .clear();
+        #[cfg(windows)]
+        refresh_open_tray_popup(app);
+        #[cfg(target_os = "macos")]
+        refresh_cached_native_menu(app);
+        return;
     }
-    let width = physical.0 as i32;
-    let height = physical.1 as i32;
-    let mut x = cursor.x as i32 - 8;
-    let mut y = cursor.y as i32 - height - 8;
-    if let Some(monitor) = &monitor {
-        let (left, top) = (monitor.position().x, monitor.position().y);
-        let right = left + monitor.size().width as i32;
-        let bottom = top + monitor.size().height as i32;
-        x = x.min(right - width - 8).max(left + 8);
-        if y < top + 8 {
-            y = cursor.y as i32 + 8;
+    state.refresh_pending.store(true, Ordering::SeqCst);
+    if state.refreshing.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    state.refresh_pending.store(false, Ordering::SeqCst);
+    let app = app.clone();
+    let port = controller.port();
+    std::thread::spawn(move || {
+        let result = control_api::instances(port);
+        let current = app.state::<Arc<crate::launcher::Launcher>>().snapshot();
+        let state = app.state::<TrayMenuState>();
+        if current.backend_running && current.task_id == view.task_id {
+            match result {
+                Ok(items) => {
+                    *state.instances.lock().unwrap_or_else(|p| p.into_inner()) = CachedInstances {
+                        task_id: view.task_id,
+                        items,
+                    };
+                }
+                Err(error) => warn!("Failed to refresh tray instances: {error:#}"),
+            }
         }
-        y = y.clamp(top + 8, (bottom - height - 8).max(top + 8));
+        state.refreshing.store(false, Ordering::SeqCst);
+        #[cfg(windows)]
+        refresh_open_tray_popup(&app);
+        #[cfg(target_os = "macos")]
+        refresh_cached_native_menu(&app);
+        let pending = state.refresh_pending.swap(false, Ordering::SeqCst);
+        if current.backend_running && (current.task_id != view.task_id || pending) {
+            refresh_tray_instances(&app);
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn instance(name: &str, status: &str) -> control_api::InstanceInfo {
+        control_api::InstanceInfo {
+            name: name.into(),
+            status: status.into(),
+        }
     }
-    window
-        .set_position(tauri::PhysicalPosition::new(x, y))
-        .context("set tray menu position")?;
-    window.show().context("show tray menu")?;
-    window.set_focus().context("focus tray menu")?;
-    Ok(())
+
+    fn ids(entries: &[Option<(String, String)>]) -> Vec<&str> {
+        entries
+            .iter()
+            .filter_map(|entry| entry.as_ref().map(|(id, _)| id.as_str()))
+            .collect()
+    }
+
+    #[test]
+    fn tray_base_actions_remain_available_without_instances() {
+        let entries = menu_entries(&[]);
+        assert_eq!(ids(&entries), ["home", "toggle", "quit"]);
+        assert_eq!(entries.iter().filter(|entry| entry.is_none()).count(), 1);
+    }
+
+    #[test]
+    fn tray_preserves_instance_and_batch_actions_between_base_items() {
+        let entries = menu_entries(&[
+            instance("alas:主号", "running"),
+            instance("alas2", "stopped"),
+            instance("alas3", "unknown"),
+        ]);
+        assert_eq!(
+            ids(&entries),
+            [
+                "home",
+                "toggle",
+                "scheduler:stop:alas:主号",
+                "scheduler:start:alas2",
+                "scheduler:start:alas3",
+                "scheduler:start-all",
+                "scheduler:stop-all",
+                "quit",
+            ]
+        );
+        assert_eq!(entries.iter().filter(|entry| entry.is_none()).count(), 3);
+    }
+
+    #[test]
+    fn popup_height_matches_rows_and_separators() {
+        assert_eq!(menu_height(0), 141.0);
+        assert_eq!(menu_height(1), 267.0);
+        assert_eq!(menu_height(3), 339.0);
+    }
+
+    #[test]
+    fn tray_cache_cannot_leak_instances_from_another_backend_session() {
+        let cache = CachedInstances {
+            task_id: 7,
+            items: vec![instance("alas", "running")],
+        };
+        assert_eq!(cache.for_session(7, true).len(), 1);
+        assert!(cache.for_session(7, false).is_empty());
+        assert!(cache.for_session(8, true).is_empty());
+    }
 }

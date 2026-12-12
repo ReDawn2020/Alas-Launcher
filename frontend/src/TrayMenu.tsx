@@ -1,7 +1,6 @@
-// 托盘右键自绘菜单（?view=tray）：整个窗口即一枚 Fluent 风格悬浮菜单，
-// 由 Rust 侧预建的无边框透明窗口承载（见 src/tray_menu.rs）。
-// 菜单项动作经 tray_menu_action 命令回传，复用原生菜单同一套业务逻辑。
-import { useEffect, useState, type ComponentType } from "react";
+// 明石源 Fluent 风格托盘菜单（?view=tray）；监听器安装后向 Rust 确认就绪。
+import { useEffect, useRef, useState, type ComponentType } from "react";
+import { listen } from "@tauri-apps/api/event";
 import {
   Eye16Regular,
   Home16Regular,
@@ -10,7 +9,7 @@ import {
   Power20Regular,
   Stop16Regular,
 } from "@fluentui/react-icons";
-import { command, getContext } from "./bridge";
+import { command, getContext, native } from "./bridge";
 import { translator, type Key } from "./i18n";
 import type { LauncherSettings } from "./types";
 import styles from "./trayMenu.module.css";
@@ -25,54 +24,83 @@ interface InstanceInfo {
   status: string;
 }
 
+interface TrayView {
+  locale: string;
+  reducedMotion: boolean;
+  instances: InstanceInfo[];
+  opening?: boolean;
+}
+
 export function TrayMenu() {
+  const menu = useRef<HTMLElement>(null);
   const [locale, setLocale] = useState("zh-CN");
   const [motion, setMotion] = useState(true);
   const [instances, setInstances] = useState<InstanceInfo[]>([]);
+  const [opened, setOpened] = useState(0);
   const t = translator(locale);
 
   useEffect(() => {
-    // 无边框透明窗口：清除 index.html 的首帧底色，让菜单圆角外全透明。
     document.documentElement.style.background = "transparent";
     document.body.style.background = "transparent";
     let disposed = false;
-    getContext()
-      .then((c) => {
-        if (!disposed) {
-          setLocale(c.locale);
-          document.documentElement.lang = c.locale;
-        }
-      })
-      .catch(() => {});
-    // 减弱动态效果时跳过入场动画；读取失败保持动画（非 Tauri 预览等）。
-    command<LauncherSettings>("settings_get")
-      .then((s) => {
-        if (!disposed) setMotion(!s.reducedMotion);
-      })
-      .catch(() => {});
-    // 每次弹窗获得焦点时刷新实例状态：弹出前 Rust 已按实例数定好窗口尺寸。
-    const refresh = () => {
-      command<InstanceInfo[]>("tray_instances")
-        .then((list) => {
-          if (!disposed) setInstances(list);
-        })
-        .catch(() => {
-          if (!disposed) setInstances([]);
-        });
+    let receivedDisplay = false;
+    let unlisten: (() => void) | undefined;
+    const apply = (view: TrayView) => {
+      if (disposed) return;
+      setLocale(view.locale);
+      document.documentElement.lang = view.locale;
+      setMotion(!view.reducedMotion);
+      setInstances(view.instances);
     };
-    refresh();
-    window.addEventListener("focus", refresh);
+    const prepare = async () => {
+      if (native) {
+        unlisten = await listen<TrayView>("tray-menu://show", (event) => {
+          receivedDisplay = true;
+          apply(event.payload);
+          if (event.payload.opening) setOpened((value) => value + 1);
+        });
+        if (disposed) { unlisten(); return; }
+        const initial = await command<TrayView>("tray_menu_ready");
+        if (!receivedDisplay) apply(initial);
+      } else {
+        const context = await getContext();
+        const settings = await command<LauncherSettings>("settings_get");
+        apply({ locale: context.locale, reducedMotion: settings.reducedMotion, instances: [] });
+      }
+    };
+    void prepare().catch(() => {});
     return () => {
       disposed = true;
-      window.removeEventListener("focus", refresh);
+      unlisten?.();
     };
   }, []);
 
   useEffect(() => {
-    // 右键弹窗本身不应再弹系统默认菜单；Esc 收起弹窗。
+    const focusFirst = () => menu.current?.querySelector<HTMLButtonElement>('[role="menuitem"]')?.focus();
+    focusFirst();
+    // 显示快照可能在隐藏状态提交；原生窗口获得焦点时再同步一次。
+    window.addEventListener("focus", focusFirst);
+    return () => window.removeEventListener("focus", focusFirst);
+  }, [opened]);
+
+  useEffect(() => {
     const block = (event: MouseEvent) => event.preventDefault();
     const onKey = (event: KeyboardEvent) => {
-      if (event.key === "Escape") void command("tray_menu_hide").catch(() => {});
+      if (event.key === "Escape") {
+        event.preventDefault();
+        void command("tray_menu_hide").catch(() => {});
+        return;
+      }
+      if (!["ArrowDown", "ArrowUp", "Home", "End", "Tab"].includes(event.key)) return;
+      const entries = Array.from(menu.current?.querySelectorAll<HTMLButtonElement>('[role="menuitem"]') ?? []);
+      if (!entries.length) return;
+      event.preventDefault();
+      const current = entries.indexOf(document.activeElement as HTMLButtonElement);
+      const backward = event.key === "ArrowUp" || (event.key === "Tab" && event.shiftKey);
+      const next = event.key === "Home" ? 0 : event.key === "End" ? entries.length - 1
+        : (current + (backward ? -1 : 1) + entries.length) % entries.length;
+      entries[next].focus();
+      entries[next].scrollIntoView?.({ block: "nearest" });
     };
     document.addEventListener("contextmenu", block);
     window.addEventListener("keydown", onKey);
@@ -88,6 +116,8 @@ export function TrayMenu() {
 
   return (
     <nav
+      ref={menu}
+      key={opened}
       className={styles.menu}
       role="menu"
       aria-label="ALAS++"
@@ -99,6 +129,7 @@ export function TrayMenu() {
         return (
           <button
             key={item.id}
+            data-action={item.id}
             type="button"
             role="menuitem"
             className={styles.item}
@@ -114,6 +145,7 @@ export function TrayMenu() {
       {instances.length > 0 && (
         <>
           <div className={styles.separator} role="separator" />
+          <div className={styles.instances} role="group">
           {instances.map((instance) => {
             const running = instance.status === "running";
             return (
@@ -135,6 +167,7 @@ export function TrayMenu() {
               </button>
             );
           })}
+          </div>
           <div className={styles.separator} role="separator" />
           <button
             type="button"

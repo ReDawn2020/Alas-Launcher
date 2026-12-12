@@ -3,5 +3,5 @@
   "identifier": "tray-menu-local",
   "description": "The Windows tray popup menu may read its locale and settings, run tray actions and hide itself.",
   "windows": ["tray_menu"],
-  "permissions": ["allow-launcher-read", "allow-tray-menu"]
+  "permissions": ["allow-launcher-read", "allow-tray-menu", "core:event:allow-listen", "core:event:allow-unlisten"]
 }

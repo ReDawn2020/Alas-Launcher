@@ -67,10 +67,14 @@ export interface LauncherSettings {
   autoStartService: boolean;
   keepWebviewOnTray: boolean;
   reducedMotion: boolean;
+  disableBackgroundVideo: boolean;
   preventSleep: boolean;
+  /** 背景音乐使用背景视频自身的音轨。 */
+  audioEnabled: boolean;
   language: string | null;
   accentColor: string | null;
   customBackgroundImage: string | null;
+  customBackgroundVideo: string | null;
   downloadSource: "auto" | "cnb" | "github";
   pythonSource: "auto" | "nju" | "ustc" | "npmmirror" | "aliyun" | "cnb" | "astral";
   nodejsSource: "auto" | "official" | "npmmirror" | "nju";
