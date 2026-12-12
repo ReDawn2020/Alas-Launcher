@@ -230,7 +230,7 @@ fn prepare_python(root: &Path, sources: &Preferences, cancel: Arc<AtomicBool>, p
     if crate::uv_runtime::is_project(root) {
         let fingerprint = fingerprint(root);
         let environment = crate::uv_runtime::environment(&private_root_for(root), &fingerprint);
-        let usage = preparation.use_environment(environment.file_name().and_then(|name| name.to_str()).ok_or_else(|| anyhow!("missing environment name"))?)?;
+        let usage = preparation.use_environment_cancellable(environment.file_name().and_then(|name| name.to_str()).ok_or_else(|| anyhow!("missing environment name"))?, &cancel)?;
         progress(SplashUpdate::loading(rust_i18n::t!("setup.preparing_env"), rust_i18n::t!("setup.uv_parsing"), 45));
         let python = crate::uv_runtime::prepare(root, &private_root_for(root), &fingerprint, &usage, sources, cancel.clone(), force)?;
         if !usable_python(&python, root, &cancel)? { bail!(rust_i18n::t!("uv_runtime.probe_failed").to_string()); }
@@ -253,7 +253,7 @@ fn prepare_python(root: &Path, sources: &Preferences, cancel: Arc<AtomicBool>, p
     progress(SplashUpdate::loading(rust_i18n::t!("setup.preparing_env"), rust_i18n::t!("setup.downloading_python_title"), 45));
     let mamba = components::ensure_micromamba(cancel.clone(), sources.normalized_proxy().as_deref())?;
     let environment = private_root().join("runtime");
-    let usage = preparation.use_environment("runtime")?;
+    let usage = preparation.use_environment_cancellable("runtime", &cancel)?;
     usage.ensure_modifiable()?;
     fs::create_dir_all(private_root())?;
     if environment.exists() {
@@ -469,6 +469,8 @@ pub fn setup_azurpilot_repo(mut progress: impl FnMut(SplashUpdate), cancel: Arc<
     }
     // 点「启动」时才创建安装目录下的 `Alas`（首次启动前保持磁盘干净）。
     fs::create_dir_all(&root)?;
+    let _session = crate::runtime_ownership::Scope::enter(crate::runtime_ownership::Session::create(&repository::data_dir(), &repository::repository_key(&root))?);
+    crate::environment_cleanup::recover_previous_sessions(&repository::data_dir(), &repository::repository_key(&root), &cancel)?;
     env::set_current_dir(&root)?;
     progress(SplashUpdate::loading(rust_i18n::t!("setup.preparing_workspace"), rust_i18n::t!("setup.checking_env"), 5));
     if components::deployment_required(&root) { components::deploy(&root, &mut progress, cancel.clone(), false, &settings.sources)?; }
@@ -496,6 +498,8 @@ pub fn setup_azurpilot_repo(mut progress: impl FnMut(SplashUpdate), cancel: Arc<
 }
 pub fn repair_environment(mut progress: impl FnMut(SplashUpdate), cancel: Arc<AtomicBool>, sources: &Preferences) -> Result<()> {
     let root = azurpilot_repo_dir();
+    let _session = crate::runtime_ownership::Scope::enter(crate::runtime_ownership::Session::create(&repository::data_dir(), &repository::repository_key(&root))?);
+    crate::environment_cleanup::recover_previous_sessions(&repository::data_dir(), &repository::repository_key(&root), &cancel)?;
     components::repair(&root, &mut progress, cancel.clone(), sources)?;
     let prepared = prepare_python(&root, sources, cancel.clone(), &mut progress, true)?;
     build_frontend(&prepared.path, sources, cancel, &mut progress, false)

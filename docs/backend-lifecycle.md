@@ -10,12 +10,19 @@
 | 用途 | 新名称 | 兼容名称 |
 | --- | --- | --- |
 | 子进程归属 | `AP_LAUNCHER_PID` | `ALAS_LAUNCHER_PID` |
+| 启动器启动时间 | `AP_LAUNCHER_START` | `ALAS_LAUNCHER_START` |
+| 数据目录身份 | `AP_LAUNCHER_INSTALL` | `ALAS_LAUNCHER_INSTALL` |
+| 仓库标识 | `AP_LAUNCHER_REPOSITORY` | `ALAS_LAUNCHER_REPOSITORY` |
+| 本次会话 | `AP_LAUNCHER_SESSION` | `ALAS_LAUNCHER_SESSION` |
 | Windows Job 脱离能力 | `AP_LAUNCHER_JOB_BREAKAWAY` | `ALAS_LAUNCHER_JOB_BREAKAWAY` |
 | WebUI 免密信任密钥 | `AP_WEBUI_TRUST_SECRET` | `ALAS_WEBUI_TRUST_SECRET` |
 
-归属标记与信任密钥只注入后端命令，不写入启动器的全局环境；Job 脱离能力仅在 Windows 后端命令上设置。
-兜底清理要求两套归属标记同时匹配当前启动器 PID；任一套被后端清除，即认为该进程已脱离托管，兼容只清除旧标记的后端。
-后端启动独立模拟器时应清除两套归属标记、能力声明及信任密钥，防止协议数据继续传给模拟器。
+归属、会话和信任字段仅注入对应子命令，不写入启动器的全局环境；准备任务的线程作用域与每次后端启动使用独立会话。完整归属字段须与当前数据目录/仓库组内 `.runtime-sessions/` 的凭证匹配。清除任一字段后不再允许凭会话强杀；若进程仍实际执行私有环境内的 Python，则继续阻止环境修改。普通 native 进程单纯继承环境变量不构成回收依据。
+后端启动独立模拟器时应清除两套 PID、启动时间、安装、仓库和会话标记，以及 Job 能力和信任密钥；兼容桥在生成 breakaway 子进程时移除这些私有字段。
+
+停止时固定待回收的运行时身份，不把后来出现的新会话纳入旧回收线程。后台清理在派发前登记完成凭据，确认目标退出、释放环境租约之后才通知；启动/修复先作五秒可取消等待，超时保留环境并报占用。身份不可读继续等待，确认已复用的 PID 则结束旧目标。
+
+启动前只恢复本安装、当前仓库组内且 owner 已确认退出的旧运行时；目标环境检查在部署/更新前执行，端口检查在后端启动前执行。其他安装、未知归属和已脱离的独立进程均不强杀。Windows 重新核对原始创建时间后在固定句柄上终止；Unix 保留 PID/秒级启动时间复核，存在极小复用竞态。详见 [本地运行说明](local-alas.md#自身残留运行时的恢复)。
 
 ## Windows Job 与模拟器
 

@@ -16,6 +16,7 @@ pub(crate) struct TaskChild {
 
 impl TaskChild {
     pub fn spawn(command: &mut Command) -> io::Result<Self> {
+        crate::runtime_ownership::configure_active(command);
         command.create_no_window();
         #[cfg(windows)]
         let child = crate::backend_process::BackendChild::spawn(command)?;

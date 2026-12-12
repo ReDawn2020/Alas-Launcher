@@ -465,6 +465,7 @@ impl Launcher {
         let controller = self.clone();
         thread::spawn(move || {
             let result = (|| {
+                crate::backend::wait_for_previous_cleanup(&cancel)?;
                 let environment = setup_azurpilot_repo(
                     |u| controller.publish(task, u),
                     cancel.clone(),
@@ -515,6 +516,7 @@ impl Launcher {
         let controller = self.clone();
         thread::spawn(move || {
             let result = (|| {
+                crate::backend::wait_for_previous_cleanup(&cancel)?;
                 setup::repair_environment(
                     |u| controller.publish(task, u),
                     cancel,

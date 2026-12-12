@@ -10,6 +10,7 @@ use std::{
     net::TcpStream,
     path::{Path, PathBuf},
     process::{Command, ExitStatus},
+    sync::{atomic::AtomicBool, Arc, Condvar, Mutex, OnceLock},
     thread::sleep,
     time::Duration,
 };
@@ -19,7 +20,7 @@ use chrono::Local;
 #[cfg(unix)]
 use command_group::{CommandGroup, GroupChild as BackendChild};
 use serde_json::Value as JsonValue;
-use tracing::{info, warn};
+use tracing::warn;
 
 #[cfg(windows)]
 use crate::backend_process::BackendChild;
@@ -255,6 +256,7 @@ pub struct ManagedBackend {
     child: Option<BackendChild>,
     environment: Option<crate::environment_cleanup::EnvironmentUse>,
     cleanup_processes: Option<Vec<CapturedProcess>>,
+    cleanup_session: Option<crate::runtime_ownership::Session>,
 }
 
 /// `ManagedBackend` 的启动与终止逻辑。
@@ -281,7 +283,7 @@ impl ManagedBackend {
         environment: Option<crate::environment_cleanup::EnvironmentUse>,
     ) -> Result<Self> {
         crate::launcher::ensure_not_cancelled(cancel)?;
-        kill_processes_using_port(config.port)?;
+        kill_processes_using_port(config.port, cancel)?;
 
         // 使用仓库 venv 内的 Python 解释器，避免依赖系统全局 Python 环境。
         let mut command = Command::new(venv_python());
@@ -290,7 +292,10 @@ impl ManagedBackend {
         command.current_dir(azurpilot_repo_dir());
         command.env("AP_BRIDGE_PORT", config.port.to_string());
         // 同时注入 AP / ALAS 的归属标记与信任密钥，兼容新旧 Python 后端。
+        let session = crate::runtime_ownership::Session::create(&crate::repository::data_dir(), &crate::repository::repository_key(&azurpilot_repo_dir()))?;
         backend_env::configure(&mut command, std::process::id(), launcher_trust_secret());
+        session.configure(&mut command);
+        if let Some(environment) = &environment { environment.bind_session(session.clone()); }
         isolate_python_child_environment(&mut command);
         command
             .env_remove("AZURPILOT_PREBUILT")
@@ -300,7 +305,7 @@ impl ManagedBackend {
         let child = command.group().create_no_window().spawn()?;
         #[cfg(windows)]
         let child = BackendChild::spawn(&mut command)?;
-        let mut res = Self { child: Some(child), environment, cleanup_processes: None };
+        let mut res = Self { child: Some(child), environment, cleanup_processes: None, cleanup_session: Some(session) };
 
         // 就绪判定：对 127.0.0.1:{port} 的 TCP 三次握手成功即认为 WebUI 可用。
         let address = format!("127.0.0.1:{}", config.port).parse().unwrap();
@@ -342,7 +347,7 @@ impl ManagedBackend {
 
     fn capture_cleanup_processes(&mut self) {
         if self.cleanup_processes.is_none() {
-            self.cleanup_processes = Some(capture_owned_python(std::process::id()));
+            self.cleanup_processes = Some(capture_owned_python(std::process::id(), self.cleanup_session.as_ref()));
         }
     }
 
@@ -386,94 +391,55 @@ impl ManagedBackend {
     }
 }
 
-/// 清理占用指定 TCP 端口的所有进程，并等待端口真正释放。
-///
-/// AzurPilot 非正常退出时常遗留占用 WebUI 端口的 Python 进程，不清掉会导致
-/// 新后端绑定端口失败。扫描失败视为可容忍路径（仅告警后放行），因为端口
-/// 本就可能无人占用；同时跳过 PID 0 与启动器自身，避免误杀。
-///
-/// # Errors
-///
-/// 当前实现把扫描失败一律降级为告警并返回 `Ok(())`，实际不会向调用方
-/// 传递 `Err`；保留 `Result` 签名以便未来收紧失败策略。
-fn kill_processes_using_port(port: u16) -> Result<()> {
-    // 扫描失败不算致命：端口很可能本来就没被占用，直接放行启动流程。
-    let pids = match pids_using_tcp_port(port) {
-        Ok(pids) => pids,
-        Err(e) => {
-            warn!("Unable to scan processes using port {}: {}", port, e);
-            return Ok(());
-        }
-    };
-    if pids.is_empty() {
-        return Ok(());
-    }
+/// 内核回收监听 socket 的等待上限；等待期间仍响应启动取消。
+const PORT_RELEASE_TIMEOUT: Duration = Duration::from_secs(5);
 
-    let current_pid = std::process::id();
-    let sys = sysinfo::System::new_all();
-    // PID 0 是系统空闲进程；current_pid 是启动器自身（自身也可能出现在
-    // 监听列表的瞬时快照中），二者都绝不能杀。
+/// 只回收本安装已结束会话的运行时监听者；无法确认的端口一律报占用。
+fn kill_processes_using_port(port: u16, cancel: &AtomicBool) -> Result<()> {
+    let data = crate::repository::data_dir();
+    let key = crate::repository::repository_key(&azurpilot_repo_dir());
+    kill_processes_using_port_for_install(port, cancel, &data, &key)
+}
+
+/// 显式传入安装身份，使隔离 fixture 不会读写真实 data 目录。
+fn kill_processes_using_port_for_install(port: u16, cancel: &AtomicBool, data: &Path, key: &str) -> Result<()> {
+    crate::launcher::ensure_not_cancelled(cancel)?;
+    let pids = pids_using_tcp_port(port)?;
+    if pids.is_empty() { return Ok(()); }
+    let system = crate::runtime_ownership::inventory()?;
     for pid in pids {
-        if pid == 0 || pid == current_pid {
+        crate::launcher::ensure_not_cancelled(cancel)?;
+        if pid == 0 || pid == std::process::id() { return Err(port_in_use(port, pid)); }
+        let Some(process) = system.process(sysinfo::Pid::from_u32(pid)) else {
+            if crate::runtime_ownership::process_may_exist(sysinfo::Pid::from_u32(pid)) { return Err(port_in_use(port, pid)); }
             continue;
-        }
-
-        let sys_pid = sysinfo::Pid::from_u32(pid);
-        match sys.process(sys_pid) {
-            Some(process) => {
-                let proc_name = process.name().to_string_lossy().to_lowercase();
-                let _is_python_or_uv = proc_name.contains("python") || proc_name.contains("uv");
-                let is_managed = backend_env::is_managed_child(process.environ(), current_pid);
-
-                if is_managed {
-                    info!(
-                        "Killing managed/runtime process {} ({}) using configured WebUI port {}",
-                        pid,
-                        process.name().to_string_lossy(),
-                        port
-                    );
-                    // sysinfo 的 kill 跨平台一致（Windows TerminateProcess，
-                    // Unix SIGKILL），无需分支处理。
-                    if !process.kill() {
-                        warn!("Failed to kill process {} using port {}", pid, port);
-                    }
-                } else {
-                    warn!(
-                        "Port {port} is occupied by an unmanaged process {} (PID {pid}), refusing to kill",
-                        process.name().to_string_lossy()
-                    );
-                    bail!(
-                        "端口 {port} 被外部进程 {} (PID {pid}) 占用，请先关闭该程序或修改 WebUI 端口",
-                        process.name().to_string_lossy()
-                    );
-                }
-            }
-            None => {
-                // 快照建立后目标进程刚好自行退出，无需处理。
-                warn!(
-                    "Process {} was using port {}, but exited before it could be killed",
-                    pid, port
-                );
-            }
-        }
+        };
+        let session = crate::runtime_ownership::Session::from_environment(data, key, process.environ())?;
+        let Some(session) = session.filter(|session| session.owner_exited(&system)) else {
+            return Err(port_in_use(port, pid));
+        };
+        if !crate::environment_cleanup::runtime_process(&process.name().to_string_lossy()) { return Err(port_in_use(port, pid)); }
+        let Some(identity) = crate::runtime_ownership::ProcessIdentity::capture(process) else { return Err(port_in_use(port, pid)); };
+        identity.kill_if(|process| session.matches(process.environ())
+            && crate::environment_cleanup::runtime_process(&process.name().to_string_lossy())
+            && crate::runtime_ownership::inventory().is_ok_and(|fresh| session.owner_exited(&fresh)));
     }
+    wait_for_port_release(port, cancel)
+}
 
-    // 等待端口真正释放后再返回：内核回收监听 socket 有延迟，立即启动
-    // 新后端可能绑定失败；5 秒上限防止极端残留拖死启动流程。
-    let start_time = std::time::Instant::now();
-    while start_time.elapsed() < Duration::from_secs(5) {
-        match pids_using_tcp_port(port) {
-            Ok(pids) if pids.is_empty() => return Ok(()),
-            Ok(_) => sleep(Duration::from_millis(100)),
-            Err(e) => {
-                warn!("Unable to verify port {} was released: {}", port, e);
-                return Ok(());
-            }
-        }
+fn port_in_use(port: u16, pid: u32) -> anyhow::Error {
+    anyhow!(rust_i18n::t!("uv_runtime.port_in_use", port = port, pid = pid).to_string())
+}
+
+fn wait_for_port_release(port: u16, cancel: &AtomicBool) -> Result<()> {
+    let deadline = std::time::Instant::now() + PORT_RELEASE_TIMEOUT;
+    loop {
+        crate::launcher::ensure_not_cancelled(cancel)?;
+        let pids = pids_using_tcp_port(port)?;
+        let Some(pid) = pids.first().copied() else { return Ok(()); };
+        if std::time::Instant::now() >= deadline { return Err(port_in_use(port, pid)); }
+        sleep(Duration::from_millis(100));
     }
-
-    warn!("Timed out waiting for port {} to be released", port);
-    Ok(())
 }
 
 /// 列出当前监听指定 TCP 端口的进程 PID 集合（Windows 实现）。
@@ -541,8 +507,9 @@ fn pids_using_tcp_port(port: u16) -> Result<BTreeSet<u32>> {
         .create_no_window()
         .output()?;
     // 非零退出码 + 空 stdout 是 lsof 表示"没有匹配进程"的方式，不是故障。
-    if !output.status.success() && output.stdout.is_empty() {
-        return Ok(BTreeSet::new());
+    if !output.status.success() {
+        if output.status.code() == Some(1) && output.stdout.is_empty() && output.stderr.is_empty() { return Ok(BTreeSet::new()); }
+        bail!("unable to inspect listening TCP processes");
     }
 
     // 输出每行一个 PID；空行与无法解析的行直接忽略。
@@ -564,27 +531,120 @@ fn local_address_uses_port(address: &str, port: u16) -> bool {
         == Some(port)
 }
 
+/// 等待旧会话回收时不持有控制器的 model/backend 锁。
+#[derive(Default)]
+struct CleanupTracker {
+    state: Mutex<CleanupTrackerState>,
+    changed: Condvar,
+}
+
+#[derive(Default)]
+struct CleanupTrackerState {
+    pending: usize,
+    // 线程创建失败时不能让闭包析构提前释放租约。全局 tracker 保留到启动器退出。
+    retained_environments: Vec<crate::environment_cleanup::EnvironmentUse>,
+}
+
+struct CleanupReceipt {
+    tracker: Arc<CleanupTracker>,
+}
+
+impl CleanupTracker {
+    fn register(self: &Arc<Self>) -> CleanupReceipt {
+        self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).pending += 1;
+        CleanupReceipt { tracker: self.clone() }
+    }
+
+    fn wait(&self, cancel: &AtomicBool, budget: Duration) -> Result<()> {
+        let deadline = std::time::Instant::now() + budget;
+        let mut state = self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        loop {
+            crate::launcher::ensure_not_cancelled(cancel)?;
+            if state.pending == 0 { return Ok(()); }
+            let Some(remaining) = deadline.checked_duration_since(std::time::Instant::now()).filter(|time| !time.is_zero()) else {
+                bail!(rust_i18n::t!("uv_runtime.environment_in_use").to_string());
+            };
+            let (next, _) = self.changed.wait_timeout(state, remaining.min(Duration::from_millis(50)))
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            state = next;
+        }
+    }
+}
+
+impl CleanupReceipt {
+    /// 完成通知必须晚于租约释放；receipt 意外析构不能被当作回收成功。
+    fn complete_after<T>(self, environment: T, reap: impl FnOnce()) {
+        reap();
+        drop(environment);
+        let mut state = self.tracker.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.pending -= 1;
+        self.tracker.changed.notify_all();
+    }
+
+    fn retain_environment(self, environment: Option<crate::environment_cleanup::EnvironmentUse>) {
+        if let Some(environment) = environment {
+            self.tracker.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+                .retained_environments.push(environment);
+        }
+        // pending 故意不减；即使没有私有租约，也不能越过尚未确认完成的旧回收任务。
+    }
+}
+
+fn cleanup_tracker() -> &'static Arc<CleanupTracker> {
+    static TRACKER: OnceLock<Arc<CleanupTracker>> = OnceLock::new();
+    TRACKER.get_or_init(|| Arc::new(CleanupTracker::default()))
+}
+
+pub(crate) fn wait_for_previous_cleanup(cancel: &AtomicBool) -> Result<()> {
+    cleanup_tracker().wait(cancel, Duration::from_secs(5))
+}
+
+fn start_cleanup_worker(
+    tracker: &Arc<CleanupTracker>, captured: Vec<CapturedProcess>, launcher_pid: u32,
+    environment: Option<crate::environment_cleanup::EnvironmentUse>,
+    session: Option<crate::runtime_ownership::Session>,
+) {
+    // 在 spawn 前登记并在调用方保留 payload；spawn 失败时闭包析构不会释放最后一个租约。
+    let work = Arc::new(Mutex::new(Some((tracker.register(), captured, environment))));
+    let worker = work.clone();
+    let result = std::thread::Builder::new().name("backend-reaper".to_owned()).spawn(move || {
+        let (receipt, captured, environment) = worker.lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()).take().unwrap();
+        let candidate = environment.as_ref().map(|environment| environment.path().to_owned());
+        receipt.complete_after(environment, || reap_captured_processes(captured, launcher_pid, session.as_ref(), candidate.as_deref()));
+    });
+    if let Err(error) = result {
+        let (receipt, _, environment) = work.lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()).take().unwrap();
+        receipt.retain_environment(environment);
+        warn!("Failed to start backend reaper; retaining its cleanup receipt and environment lease: {error}");
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct CapturedProcess {
     pid: sysinfo::Pid,
     start_time: u64,
+    identity: Option<crate::runtime_ownership::ProcessIdentity>,
 }
 
 fn cleanup_refresh_kind() -> sysinfo::ProcessRefreshKind {
-    sysinfo::ProcessRefreshKind::nothing().with_environ(sysinfo::UpdateKind::Always)
+    crate::runtime_ownership::refresh_kind()
 }
 
-/// 只同步捕获此时已存在的 owned Python；后台不得重新扫描并扩充目标。
-fn capture_owned_python(launcher_pid: u32) -> Vec<CapturedProcess> {
+/// 仅同步捕获此时存在且完整会话匹配的 Python/uv；后台不得扩充目标。
+fn capture_owned_python(launcher_pid: u32, session: Option<&crate::runtime_ownership::Session>) -> Vec<CapturedProcess> {
+    let Some(session) = session else { return Vec::new(); };
     let system = sysinfo::System::new_with_specifics(
         sysinfo::RefreshKind::nothing().with_processes(cleanup_refresh_kind()),
     );
     system.processes().values().filter(|process| {
         process.pid().as_u32() != launcher_pid
-            && process.name().to_string_lossy().to_ascii_lowercase().contains("python")
-            && backend_env::is_managed_child(process.environ(), launcher_pid)
+            && crate::environment_cleanup::runtime_process(&process.name().to_string_lossy())
+            && session.matches(process.environ())
     }).map(|process| CapturedProcess {
         pid: process.pid(), start_time: process.start_time(),
+        identity: crate::runtime_ownership::ProcessIdentity::capture(process),
     }).collect()
 }
 
@@ -629,8 +689,30 @@ fn process_may_exist(pid: sysinfo::Pid) -> bool {
     unsafe { WaitForSingleObject(handle.as_raw_handle() as _, 0) != WAIT_OBJECT_0 }
 }
 
+/// 最终发信号时必须再次确认运行时类型：Unix exec 不会改变 PID/启动时间。
+fn cleanup_process_allowed(process: &sysinfo::Process, launcher_pid: u32,
+    session: Option<&crate::runtime_ownership::Session>) -> bool {
+    if let Some(session) = session {
+        return session.matches(process.environ())
+            && crate::environment_cleanup::runtime_process(&process.name().to_string_lossy());
+    }
+    // 租约 fixture 本身是 Rust 测试二进制；生产构建不存在此例外。
+    #[cfg(test)]
+    {
+        backend_env::is_managed_child(process.environ(), launcher_pid)
+            && crate::runtime_ownership::value(process.environ(), "AZURPILOT_CLEANUP_FIXTURE_ROLE")
+                .and_then(std::ffi::OsStr::to_str)
+                .is_some_and(|role| matches!(role, "owned" | "detached" | "late" | "orphan"))
+            && process.cmd().windows(2).any(|arguments| arguments[0] == "--exact"
+                && arguments[1] == "backend::tests::cleanup_lease_fixture")
+    }
+    #[cfg(not(test))]
+    { let _ = launcher_pid; false }
+}
+
 /// 只处理固定身份；每轮重新读取标记，发出 kill 后仍等到确认退出。
-fn reap_captured_processes(mut captured: Vec<CapturedProcess>, launcher_pid: u32) {
+fn reap_captured_processes(mut captured: Vec<CapturedProcess>, launcher_pid: u32,
+    session: Option<&crate::runtime_ownership::Session>, candidate: Option<&Path>) {
     let started = std::time::Instant::now();
     let mut warned = false;
     while !captured.is_empty() {
@@ -641,18 +723,34 @@ fn reap_captured_processes(mut captured: Vec<CapturedProcess>, launcher_pid: u32
             sysinfo::ProcessesToUpdate::Some(&pids), true, cleanup_refresh_kind(),
         );
         captured.retain(|target| {
+            if !process_may_exist(target.pid) { return false; }
             let Some(process) = system.process(target.pid) else {
                 return process_may_exist(target.pid);
             };
-            match captured_action(
+            // Windows 可能在同一秒内复用 PID；只有 native 创建时间确实不同才完成旧目标。
+            if target.identity.is_some_and(|identity| identity.confirmed_replaced(process)) { return false; }
+            let action = captured_action(
                 target.start_time, process.start_time(),
                 process.status() == sysinfo::ProcessStatus::Zombie,
-                backend_env::is_managed_child(process.environ(), launcher_pid),
-            ) {
+                cleanup_process_allowed(process, launcher_pid, session),
+            );
+            if action == CapturedAction::Finished { return false; }
+            // 读取失败与身份被替换不同；未核实固定身份前不得放开环境租约。
+            let Some(identity) = target.identity.filter(|identity| identity.matches(process)) else { return true; };
+            match action {
                 CapturedAction::Finished => false,
-                CapturedAction::Wait => true,
+                CapturedAction::Wait => {
+                    // 完整可读、已脱离且并非运行时/不再使用环境时可放开租约。
+                    // 仍在私有环境内执行的 Python 即使清了标记也继续等待。
+                    if session.is_some() && !process.environ().is_empty() && process.exe().is_some()
+                        && !process.cmd().is_empty() && process.cwd().is_some()
+                        && (!crate::environment_cleanup::runtime_process(&process.name().to_string_lossy())
+                            || candidate.is_some_and(|path| !crate::environment_cleanup::process_uses_environment(process, path))) {
+                        false
+                    } else { true }
+                }
                 CapturedAction::Kill => {
-                    let _ = process.kill();
+                    identity.kill_if(|fresh| cleanup_process_allowed(fresh, launcher_pid, session));
                     true
                 }
             }
@@ -682,11 +780,7 @@ impl Drop for ManagedBackend {
         }
         let captured = self.cleanup_processes.take().unwrap_or_default();
         let environment = self.environment.take();
-        let current_pid = std::process::id();
-        std::thread::spawn(move || {
-            let _environment = environment;
-            reap_captured_processes(captured, current_pid);
-        });
+        start_cleanup_worker(cleanup_tracker(), captured, std::process::id(), environment, self.cleanup_session.take());
     }
 }
 
@@ -829,6 +923,64 @@ mod tests {
     use super::*;
 
     #[test]
+    fn cleanup_receipt_completes_only_after_reaping_and_releasing_its_lease() {
+        use std::sync::atomic::Ordering;
+        struct LeaseProbe {
+            tracker: Arc<CleanupTracker>,
+            released: Arc<AtomicBool>,
+        }
+        impl Drop for LeaseProbe {
+            fn drop(&mut self) {
+                assert_eq!(self.tracker.state.lock().unwrap().pending, 1);
+                self.released.store(true, Ordering::SeqCst);
+            }
+        }
+        let tracker = Arc::new(CleanupTracker::default());
+        let receipt = tracker.register();
+        let released = Arc::new(AtomicBool::new(false));
+        let lease = LeaseProbe { tracker: tracker.clone(), released: released.clone() };
+        receipt.complete_after(lease, || {
+            assert!(!released.load(Ordering::SeqCst));
+            assert_eq!(tracker.state.lock().unwrap().pending, 1);
+        });
+        tracker.wait(&AtomicBool::new(false), Duration::ZERO).unwrap();
+        assert!(released.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn cleanup_wait_timeout_and_cancel_never_complete_an_unfinished_receipt() {
+        use std::sync::atomic::Ordering;
+        let tracker = Arc::new(CleanupTracker::default());
+        let receipt = tracker.register();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let error = tracker.wait(&cancel, Duration::ZERO).unwrap_err();
+        assert_eq!(error.to_string(), rust_i18n::t!("uv_runtime.environment_in_use").to_string());
+        assert_eq!(tracker.state.lock().unwrap().pending, 1);
+        let waiter_tracker = tracker.clone();
+        let waiter_cancel = cancel.clone();
+        let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+        let waiter = std::thread::spawn(move || {
+            let result = waiter_tracker.wait(&waiter_cancel, Duration::from_secs(30));
+            sender.send(result).unwrap();
+        });
+        cancel.store(true, Ordering::SeqCst);
+        let error = receiver.recv_timeout(Duration::from_secs(1)).unwrap().unwrap_err();
+        assert_eq!(error.to_string(), rust_i18n::t!("launcher.cancelled").to_string());
+        waiter.join().unwrap();
+        assert_eq!(tracker.state.lock().unwrap().pending, 1);
+        receipt.complete_after((), || {});
+        cancel.store(false, Ordering::SeqCst);
+        tracker.wait(&cancel, Duration::ZERO).unwrap();
+    }
+
+    #[test]
+    fn abandoned_cleanup_receipt_cannot_report_success() {
+        let tracker = Arc::new(CleanupTracker::default());
+        drop(tracker.register());
+        assert!(tracker.wait(&AtomicBool::new(false), Duration::ZERO).is_err());
+    }
+
+    #[test]
     fn captured_identity_rechecks_start_time_and_preserves_detached_or_unknown_processes() {
         assert_eq!(captured_action(10, 10, false, true), CapturedAction::Kill);
         assert_eq!(captured_action(10, 11, false, true), CapturedAction::Finished);
@@ -911,7 +1063,7 @@ mod tests {
         assert!(process.environ().iter().any(|value| {
             value == &std::ffi::OsString::from(format!("AZURPILOT_CLEANUP_FIXTURE_ROLE={role}"))
         }));
-        CapturedProcess { pid, start_time: process.start_time() }
+        CapturedProcess { pid, start_time: process.start_time(), identity: crate::runtime_ownership::ProcessIdentity::capture(process) }
     }
 
     #[cfg(unix)]
@@ -932,6 +1084,242 @@ mod tests {
             let _ = self.0.kill();
             let _ = self.0.wait();
         }
+    }
+
+    const PORT_FIXTURE: &str = "backend::tests::isolated_port_fixture";
+    const PORT_ROLES: &[&str] = &["runtime", "native", "foreign", "external", "detached"];
+
+    fn port_fixture_command(executable: &Path, role: &str, directory: &Path) -> Command {
+        let mut command = Command::new(executable);
+        command.args(["--exact", PORT_FIXTURE, "--nocapture"])
+            .env("AP_BACKEND_PORT_FIXTURE_ROLE", role)
+            .env("AP_BACKEND_PORT_FIXTURE_DIRECTORY", directory)
+            .stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::inherit()).create_no_window();
+        #[cfg(windows)]
+        command.env("__COMPAT_LAYER", "RunAsInvoker");
+        command
+    }
+
+    fn random_loopback_listener() -> std::net::TcpListener {
+        loop {
+            let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+            if listener.local_addr().unwrap().port() != 22267 { return listener; }
+        }
+    }
+
+    #[test]
+    fn isolated_port_fixture() {
+        let Ok(role) = std::env::var("AP_BACKEND_PORT_FIXTURE_ROLE") else { return; };
+        let directory = PathBuf::from(std::env::var_os("AP_BACKEND_PORT_FIXTURE_DIRECTORY").unwrap());
+        let data = directory.join("data");
+        let candidate = data.join("environments").join(LEASE_KEY).join(LEASE_ENVIRONMENT);
+        let executable_name = if cfg!(windows) { "python.exe" } else { "python" };
+        let native = directory.join("native").join(if cfg!(windows) { "listener.exe" } else { "listener" });
+        if role == "owner" {
+            let session = crate::runtime_ownership::Session::create(&data, LEASE_KEY).unwrap();
+            let foreign = crate::runtime_ownership::Session::create(&directory.join("foreign-data"), LEASE_KEY).unwrap();
+            for role in PORT_ROLES.iter().copied().chain(if cfg!(unix) { Some("exec-runtime") } else { None }) {
+                let executable = match role {
+                    "native" => native.clone(),
+                    "foreign" => directory.join("outside").join(executable_name),
+                    _ => candidate.join(executable_name),
+                };
+                let mut command = port_fixture_command(&executable, role, &directory);
+                command.current_dir(directory.join("outside"))
+                    .env("VIRTUAL_ENV", &candidate).env("UV_PROJECT_ENVIRONMENT", &candidate);
+                if role == "foreign" { foreign.configure(&mut command); }
+                else { session.configure(&mut command); }
+                if role == "external" {
+                    for prefix in ["AP_", "ALAS_"] {
+                        for field in ["LAUNCHER_PID", "LAUNCHER_START", "LAUNCHER_INSTALL", "LAUNCHER_REPOSITORY", "LAUNCHER_SESSION"] {
+                            command.env_remove(format!("{prefix}{field}"));
+                        }
+                    }
+                }
+                if role == "detached" { command.env_remove("ALAS_LAUNCHER_PID"); }
+                let _child = command.spawn().unwrap();
+                wait_until(|| directory.join(format!("{role}.json")).is_file(), "port listener did not start");
+            }
+            std::fs::write(directory.join("owner-ready"), "ready").unwrap();
+        } else {
+            let listener = random_loopback_listener();
+            let port = listener.local_addr().unwrap().port();
+            std::fs::write(directory.join(format!("{role}.json")), serde_json::to_vec(&serde_json::json!({
+                "pid": std::process::id(), "port": port,
+            })).unwrap()).unwrap();
+            let deadline = std::time::Instant::now() + Duration::from_secs(40);
+            while !directory.join(format!("release-{role}")).is_file() && std::time::Instant::now() < deadline {
+                #[cfg(unix)]
+                if role == "exec-runtime" && directory.join("exec-now").is_file() {
+                    use std::os::unix::process::CommandExt;
+                    // 保留 Session 环境和固定 PID/start；换成明确非 runtime 的 native 可执行文件。
+                    let error = port_fixture_command(&native, "exec-native", &directory).exec();
+                    panic!("fixture exec failed: {error}");
+                }
+                sleep(Duration::from_millis(10));
+            }
+            drop(listener);
+            return;
+        }
+        let deadline = std::time::Instant::now() + Duration::from_secs(40);
+        while !directory.join("release-owner").is_file() && std::time::Instant::now() < deadline {
+            sleep(Duration::from_millis(10));
+        }
+    }
+
+    struct PortFixtureTarget {
+        role: &'static str,
+        captured: CapturedProcess,
+        port: u16,
+        directory: PathBuf,
+    }
+
+    impl PortFixtureTarget {
+        fn read(directory: &Path, role: &'static str) -> Self {
+            let mut record = None;
+            wait_until(|| {
+                record = std::fs::read(directory.join(format!("{role}.json"))).ok()
+                    .and_then(|bytes| serde_json::from_slice::<JsonValue>(&bytes).ok());
+                record.is_some()
+            }, "port fixture did not publish its listener");
+            let record = record.unwrap();
+            let pid = sysinfo::Pid::from_u32(record["pid"].as_u64().unwrap().try_into().unwrap());
+            let port: u16 = record["port"].as_u64().unwrap().try_into().unwrap();
+            assert_ne!(port, 22267);
+            let system = crate::runtime_ownership::inventory().unwrap();
+            let process = system.process(pid).expect("port fixture process exists");
+            assert_eq!(crate::runtime_ownership::value(process.environ(), "AP_BACKEND_PORT_FIXTURE_ROLE"), Some(std::ffi::OsStr::new(role)));
+            let identity = crate::runtime_ownership::ProcessIdentity::capture(process).expect("fixture identity is readable");
+            Self { role, captured: CapturedProcess { pid, start_time: process.start_time(), identity: Some(identity) }, port, directory: directory.to_owned() }
+        }
+
+        fn alive(&self) -> bool {
+            crate::runtime_ownership::inventory().unwrap().process(self.captured.pid).is_some_and(|process| {
+                self.captured.identity.unwrap().matches(process) && process.status() != sysinfo::ProcessStatus::Zombie
+            })
+        }
+    }
+
+    impl Drop for PortFixtureTarget {
+        fn drop(&mut self) {
+            // 仅回收此临时目录发布的固定身份；Unix exec 后仍允许收尾自身 native fixture。
+            self.captured.identity.unwrap().kill_if(|process| {
+                crate::runtime_ownership::value(process.environ(), "AP_BACKEND_PORT_FIXTURE_DIRECTORY") == Some(self.directory.as_os_str())
+                    && crate::runtime_ownership::value(process.environ(), "AP_BACKEND_PORT_FIXTURE_ROLE")
+                        .and_then(std::ffi::OsStr::to_str).is_some_and(|role| role == self.role || (self.role == "exec-runtime" && role == "exec-native"))
+                    && process.cmd().windows(2).any(|arguments| arguments[0] == "--exact" && arguments[1] == PORT_FIXTURE)
+            });
+        }
+    }
+
+    struct PortFixture {
+        targets: Vec<PortFixtureTarget>,
+        owner: FixtureChild,
+        directory: tempfile::TempDir,
+    }
+
+    impl PortFixture {
+        fn start() -> Self {
+            let directory = tempfile::tempdir().unwrap();
+            let candidate = directory.path().join("data/environments").join(LEASE_KEY).join(LEASE_ENVIRONMENT);
+            for path in [&candidate, &directory.path().join("native"), &directory.path().join("outside")] {
+                std::fs::create_dir_all(path).unwrap();
+            }
+            let executable = std::env::current_exe().unwrap();
+            let runtime_name = if cfg!(windows) { "python.exe" } else { "python" };
+            std::fs::copy(&executable, candidate.join(runtime_name)).unwrap();
+            std::fs::copy(&executable, directory.path().join("outside").join(runtime_name)).unwrap();
+            let native = directory.path().join("native").join(if cfg!(windows) { "listener.exe" } else { "listener" });
+            std::fs::copy(&executable, &native).unwrap();
+            let owner = FixtureChild(port_fixture_command(&native, "owner", directory.path()).spawn().unwrap());
+            let mut targets = Vec::new();
+            for role in PORT_ROLES.iter().copied().chain(if cfg!(unix) { Some("exec-runtime") } else { None }) {
+                targets.push(PortFixtureTarget::read(directory.path(), role));
+            }
+            wait_until(|| directory.path().join("owner-ready").is_file(), "port fixture owner did not finish setup");
+            Self { targets, owner, directory }
+        }
+
+        fn target(&self, role: &str) -> &PortFixtureTarget { self.targets.iter().find(|target| target.role == role).unwrap() }
+
+        fn stop_owner(&mut self) {
+            std::fs::write(self.directory.path().join("release-owner"), "exit").unwrap();
+            wait_until(|| self.owner.0.try_wait().unwrap().is_some(), "port fixture owner did not exit");
+        }
+    }
+
+    #[test]
+    fn port_recovery_requires_exited_session_and_preserves_native_foreign_and_detached_listeners() {
+        let mut fixture = PortFixture::start();
+        let data = fixture.directory.path().join("data");
+        let cancel = AtomicBool::new(false);
+        let runtime = fixture.target("runtime");
+        let error = kill_processes_using_port_for_install(runtime.port, &cancel, &data, LEASE_KEY).unwrap_err();
+        assert_eq!(error.to_string(), port_in_use(runtime.port, runtime.captured.pid.as_u32()).to_string());
+        assert!(runtime.alive(), "a live Session owner must protect its listener");
+        fixture.stop_owner();
+        let runtime = fixture.target("runtime");
+        let system = crate::runtime_ownership::inventory().unwrap();
+        let process = system.process(runtime.captured.pid).unwrap();
+        let session = crate::runtime_ownership::Session::from_environment(&data, LEASE_KEY, process.environ()).unwrap().expect("fixture has a complete Session");
+        assert!(session.owner_exited(&system));
+        kill_processes_using_port_for_install(runtime.port, &cancel, &data, LEASE_KEY).unwrap();
+        wait_until(|| !runtime.alive(), "stale Session runtime survived port recovery");
+        assert!(pids_using_tcp_port(runtime.port).unwrap().is_empty());
+        for role in ["native", "foreign", "external", "detached"] {
+            let target = fixture.target(role);
+            if role == "native" {
+                let system = crate::runtime_ownership::inventory().unwrap();
+                let process = system.process(target.captured.pid).unwrap();
+                assert!(crate::runtime_ownership::Session::from_environment(&data, LEASE_KEY, process.environ()).unwrap().is_some(), "native fixture must retain this install's complete Session");
+                assert!(!crate::environment_cleanup::runtime_process(&process.name().to_string_lossy()));
+            }
+            let error = kill_processes_using_port_for_install(target.port, &cancel, &data, LEASE_KEY).unwrap_err();
+            assert_eq!(error.to_string(), port_in_use(target.port, target.captured.pid.as_u32()).to_string());
+            assert!(target.alive(), "protected {role} listener was killed");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fresh_reaper_permission_preserves_a_runtime_that_execed_to_native() {
+        let fixture = PortFixture::start();
+        let target = fixture.target("exec-runtime");
+        let system = crate::runtime_ownership::inventory().unwrap();
+        let process = system.process(target.captured.pid).unwrap();
+        let session = crate::runtime_ownership::Session::from_environment(&fixture.directory.path().join("data"), LEASE_KEY, process.environ()).unwrap().unwrap();
+        assert!(cleanup_process_allowed(process, std::process::id(), Some(&session)));
+        std::fs::write(fixture.directory.path().join("exec-now"), "exec").unwrap();
+        let native = PortFixtureTarget::read(fixture.directory.path(), "exec-native");
+        assert_eq!(target.captured.pid, native.captured.pid);
+        assert_eq!(target.captured.start_time, native.captured.start_time);
+        assert!(!target.captured.identity.unwrap().kill_if(|fresh| cleanup_process_allowed(fresh, std::process::id(), Some(&session))));
+        assert!(native.alive(), "fresh runtime check killed native after exec");
+        reap_captured_processes(vec![target.captured], std::process::id(), Some(&session), None);
+        assert!(native.alive(), "reaper killed native after exec");
+    }
+
+    #[test]
+    fn port_release_wait_is_bounded_to_five_seconds_and_cancellable() {
+        use std::sync::atomic::Ordering;
+        assert_eq!(PORT_RELEASE_TIMEOUT, Duration::from_secs(5));
+        let listener = random_loopback_listener();
+        let port = listener.local_addr().unwrap().port();
+        assert!(pids_using_tcp_port(port).unwrap().contains(&std::process::id()));
+        let started = std::time::Instant::now();
+        assert!(wait_for_port_release(port, &AtomicBool::new(false)).is_err());
+        assert!(started.elapsed() >= PORT_RELEASE_TIMEOUT);
+        assert!(started.elapsed() < Duration::from_secs(10), "port release wait exceeded its budget");
+        let cancel = Arc::new(AtomicBool::new(false));
+        let signal = cancel.clone();
+        let canceller = std::thread::spawn(move || { sleep(Duration::from_millis(150)); signal.store(true, Ordering::SeqCst); });
+        let started = std::time::Instant::now();
+        let error = wait_for_port_release(port, &cancel).unwrap_err();
+        canceller.join().unwrap();
+        assert_eq!(error.to_string(), rust_i18n::t!("launcher.cancelled").to_string());
+        assert!(started.elapsed() < Duration::from_secs(3), "port release wait ignored cancellation");
+        drop(listener);
     }
 
     // 后代 fixture 不是当前测试的直接 Child，用固定身份和专属环境标记兜底回收。
@@ -968,6 +1356,38 @@ mod tests {
     }
 
     #[test]
+    fn failed_cleanup_dispatch_retains_its_environment_and_pending_receipt() {
+        let directory = tempfile::tempdir().unwrap();
+        let tracker = Arc::new(CleanupTracker::default());
+        let environment = environment_fixture(directory.path());
+        tracker.register().retain_environment(Some(environment));
+        assert!(tracker.wait(&AtomicBool::new(false), Duration::ZERO).is_err());
+        assert!(!environment_available(directory.path()), "dispatch failure must not release the lease");
+        // 仅测试局部 tracker 的析构；生产 tracker 是进程级 static，退出前不会释放。
+        drop(tracker);
+        assert!(environment_available(directory.path()));
+    }
+
+    #[test]
+    fn local_cleanup_tracker_waits_for_a_still_running_detached_fixture() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut command = lease_fixture_command("detached", directory.path());
+        command.env_remove("ALAS_LAUNCHER_PID");
+        let mut child = FixtureChild(command.spawn().unwrap());
+        let target = fixture_identity(directory.path(), "detached");
+        let tracker = Arc::new(CleanupTracker::default());
+        let environment = environment_fixture(directory.path());
+        start_cleanup_worker(&tracker, vec![target], std::process::id(), Some(environment), None);
+        assert!(tracker.wait(&AtomicBool::new(false), Duration::from_millis(50)).is_err());
+        assert!(child.0.try_wait().unwrap().is_none(), "detached fixture must remain alive");
+        assert!(!environment_available(directory.path()));
+        std::fs::write(directory.path().join("release-detached"), "exit").unwrap();
+        wait_until(|| child.0.try_wait().unwrap().is_some(), "detached fixture did not exit");
+        tracker.wait(&AtomicBool::new(false), Duration::from_secs(5)).unwrap();
+        assert!(environment_available(directory.path()), "receipt completed before releasing its lease");
+    }
+
+    #[test]
     fn delayed_cleanup_keeps_lease_for_detached_process_and_never_adopts_new_session() {
         let directory = tempfile::tempdir().unwrap();
         let mut owned = FixtureChild(lease_fixture_command("owned", directory.path()).spawn().unwrap());
@@ -980,7 +1400,7 @@ mod tests {
         // 显式给出本测试身份；fixture 不是 Python，不会扫描或回收其它测试进程。
         let backend = ManagedBackend {
             child: None, environment: Some(usage),
-            cleanup_processes: Some(vec![owned_id, detached_id]),
+            cleanup_processes: Some(vec![owned_id, detached_id]), cleanup_session: None,
         };
         let mut late = FixtureChild(lease_fixture_command("late", directory.path()).spawn().unwrap());
         fixture_identity(directory.path(), "late");
@@ -1004,7 +1424,7 @@ mod tests {
         let _worker_guard = FixtureDescendant(worker_id);
         let usage = environment_fixture(directory.path());
         let mut backend = ManagedBackend {
-            child: Some(child), environment: Some(usage), cleanup_processes: Some(vec![worker_id]),
+            child: Some(child), environment: Some(usage), cleanup_processes: Some(vec![worker_id]), cleanup_session: None,
         };
         wait_until(|| backend.try_wait().unwrap().is_some(), "root fixture did not exit first");
         assert!(fixture_alive(worker_id));

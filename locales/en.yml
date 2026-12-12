@@ -447,7 +447,8 @@ components:
   bootstrap_failed: "Failed to download %{file}: %{error}"
 
 uv_runtime:
-  environment_in_use: "This Python environment is in use by another launcher or cannot currently be locked. Stop the related service and try again. Existing environments have been preserved"
+  environment_in_use: "The previous runtime is still stopping, or this Python environment is in use or cannot be safely checked. Wait for shutdown, or stop the related service and try again. Existing environments have been preserved"
+  port_in_use: "Port %{port} is in use by a process (PID %{pid}) whose ownership or shutdown cannot be safely confirmed. Stop the related service and try again"
   unsafe_environment_path: "The private environment path contains a directory link or is not a regular directory. The operation was stopped to protect existing files"
   unsupported_arch: "Automatic uv setup is not yet supported on this system architecture"
   archive_invalid: "The executable in the uv package is invalid or incomplete"

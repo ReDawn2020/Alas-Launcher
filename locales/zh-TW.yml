@@ -446,7 +446,8 @@ components:
   bootstrap_failed: "下載 %{file} 失敗：%{error}"
 
 uv_runtime:
-  environment_in_use: "此 Python 環境正由其他啟動器使用，或暫時無法鎖定。請停止相關服務後重試；既有環境已保留"
+  environment_in_use: "上次執行仍在結束，或此 Python 環境正被使用、暫時無法安全確認。請等待結束完成，或停止相關服務後重試；既有環境已保留"
+  port_in_use: "連接埠 %{port} 被無法安全確認歸屬或結束狀態的程序（PID %{pid}）占用，請停止相關服務後重試"
   unsafe_environment_path: "專用環境路徑包含目錄連結或不是一般目錄，已停止操作以保護現有檔案"
   unsupported_arch: "此系統架構暫不支援自動準備 uv"
   archive_invalid: "uv 安裝套件的執行檔無效或不完整"

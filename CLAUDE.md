@@ -116,11 +116,11 @@ Windows 和 Linux 移除原生窗口装饰（`set_decorations(false)`），通�
 `backend.rs` 在启动 `gui.py` 前会清理占用目标端口的进程：
 - **Windows**：解析 `netstat -ano -p tcp` 输出获取 PID
 - **Unix**：通过 `lsof -nP -iTCP:{port} -sTCP:LISTEN -t` 获取 PID
-- 使用 `sysinfo` 库 kill 进程，等待端口释放（最多 5 秒）
+- 仅回收本安装、当前仓库组内已确认 owner 退出且完整持久 Session 匹配的 Python/uv；未知归属和独立 native 监听者报占用。Windows 用创建时间与固定 HANDLE 终止，Unix 用 PID/秒级启动时间复核；端口释放最多等待 5 秒并响应取消。
 
 ### 子进程泄漏清理
 
-`ManagedBackend` 的 `Drop` 实现会扫描所有进程的环境变量，查找同时包含 `AP_LAUNCHER_PID={当前PID}` 和 `ALAS_LAUNCHER_PID={当前PID}` 的子进程并 kill，防止 `gui.py` 子进程泄漏；任一归属标记被后端清除后即跳过，避免误杀独立模拟器。
+`ManagedBackend` 在停止时固定本次完整会话的运行时身份，后台每次终止都重核身份、会话和运行时类型，不接纳新会话。回收线程确认退出并释放私有环境租约后才通知完成；启动/修复先等待旧回收。清除任一归属字段的进程不强杀，仍执行私有 Python 时继续保护环境，独立 native 不因继承虚拟环境变量而钉住租约。
 
 Windows 后端由 `src/backend_process.rs` 创建允许显式脱离的 Job；普通 worker 仍随 Job 回收，
 AzurPilot 启动模拟器时根据 `AP_LAUNCHER_JOB_BREAKAWAY=1` 或兼容别名 `ALAS_LAUNCHER_JOB_BREAKAWAY=1` 请求脱离，并清除清理标记和信任密钥。归属、脱离能力与免密信任密钥均同时设置 `AP_` / `ALAS_` 两套名称，集中定义在 `src/backend_env.rs`。
