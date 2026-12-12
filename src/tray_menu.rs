@@ -164,6 +164,24 @@ pub(crate) fn hide_tray_menu_window(app: &tauri::AppHandle) {
     }
 }
 
+/// WebView2 把键盘焦点交给内部子窗口时也会发出 Focused(false)。
+/// 只有前台窗口实际离开弹窗才收起，避免迟到的失焦事件关闭刚打开的菜单。
+pub(crate) fn hide_tray_menu_on_blur(app: &tauri::AppHandle) {
+    #[cfg(windows)]
+    if let Some(window) = app.get_webview_window(TRAY_MENU_LABEL) {
+        if let Ok(hwnd) = window.hwnd() {
+            use winapi::um::winuser::{GetAncestor, GetForegroundWindow, GA_ROOT};
+            let foreground = unsafe { GetForegroundWindow() };
+            let root = unsafe { GetAncestor(foreground, GA_ROOT) };
+            if !foreground.is_null() && root == hwnd.0 as winapi::shared::windef::HWND {
+                debug!("Ignoring tray blur while popup remains foreground");
+                return;
+            }
+        }
+    }
+    hide_tray_menu_window(app);
+}
+
 #[tauri::command]
 pub(crate) fn tray_menu_action(window: WebviewWindow, id: String) -> Result<(), String> {
     authorize_tray_menu(&window)?;

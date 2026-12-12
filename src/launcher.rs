@@ -1305,8 +1305,8 @@ pub(crate) fn run() -> Result<()> {
                 event: tauri::WindowEvent::Focused(false),
                 ..
             } if label == crate::tray_menu::TRAY_MENU_LABEL => {
-                // 托盘自绘菜单弹窗失焦即收起，对齐原生菜单交互。
-                crate::tray_menu::hide_tray_menu_window(app);
+                // WebView2 的 LostFocus 可延迟到弹窗重新获得前台后交付。
+                crate::tray_menu::hide_tray_menu_on_blur(app);
             }
             tauri::RunEvent::WindowEvent {
                 label,
