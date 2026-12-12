@@ -487,18 +487,15 @@ describe("background media", () => {
     expect(video()).toHaveProperty("muted", false);
     expect(poster().src).toContain(encodeURIComponent(image));
   });
-  it("pauses on hide and system or saved reduced motion, resumes only when allowed, and stops on unmount", async () => {
+  it.each([false, true])("uses the launcher switch for custom video when system reduced motion is %s, while pausing on hide and unmount", async (systemReduced) => {
     let hidden = false;
-    let reduced = false;
+    let reduced = systemReduced;
     const motionQuery = "(prefers-reduced-motion: reduce)";
     const motionListeners = new Set<(event: MediaQueryListEvent) => void>();
     const motionChanged = () => {
       const event = { matches: reduced, media: motionQuery } as MediaQueryListEvent;
       for (const listener of [...motionListeners]) listener(event);
     };
-    const removeMotionListener = vi.fn((_event: string, callback: (event: MediaQueryListEvent) => void) => {
-      motionListeners.delete(callback);
-    });
     const defaultMatchMedia = window.matchMedia;
     vi.spyOn(document, "hidden", "get").mockImplementation(() => hidden);
     window.matchMedia = vi.fn().mockImplementation((query: string) => query === motionQuery ? {
@@ -507,12 +504,22 @@ describe("background media", () => {
       addEventListener: (_event: string, callback: (event: MediaQueryListEvent) => void) => {
         motionListeners.add(callback);
       },
-      removeEventListener: removeMotionListener,
+      removeEventListener: (_event: string, callback: (event: MediaQueryListEvent) => void) => {
+        motionListeners.delete(callback);
+      },
     } : defaultMatchMedia(query));
-    mockSettings();
+    enableNativeAssets();
+    mockSettings(resolveSettings({ customBackgroundVideo: "C:/backgrounds/motion.mp4" }));
     await mount();
+    await openSettings();
     const play = vi.mocked(HTMLMediaElement.prototype.play);
     const pause = vi.mocked(HTMLMediaElement.prototype.pause);
+    const motionSwitch = screen.getByRole("switch", { name: "Reduce motion" });
+    const pausedHint = translator("en")("settings_background_video_paused");
+    expect(motionSwitch).toHaveProperty("checked", false);
+    expect(screen.queryByText(pausedHint)).toBeNull();
+    expect(video().src).toContain(encodeURIComponent("C:/backgrounds/motion.mp4"));
+    expect(play).toHaveBeenCalled();
     play.mockClear();
     pause.mockClear();
     act(() => { hidden = true; document.dispatchEvent(new Event("visibilitychange")); });
@@ -520,25 +527,26 @@ describe("background media", () => {
     expect(play).not.toHaveBeenCalled();
     act(() => { hidden = false; document.dispatchEvent(new Event("visibilitychange")); });
     expect(play).toHaveBeenCalledOnce();
+    pause.mockClear();
+    act(() => { reduced = !systemReduced; motionChanged(); });
     act(() => { reduced = true; motionChanged(); });
-    play.mockClear();
-    act(() => { hidden = true; document.dispatchEvent(new Event("visibilitychange")); });
-    act(() => { hidden = false; document.dispatchEvent(new Event("visibilitychange")); });
-    expect(play).not.toHaveBeenCalled();
-    await openSettings();
-    expect(await screen.findByText(translator("en")("settings_background_video_paused"))).toBeTruthy();
-    act(() => { reduced = false; motionChanged(); });
-    expect(play).toHaveBeenCalled();
-    fireEvent.click(screen.getByRole("switch", { name: "Reduce motion" }));
+    expect(pause).not.toHaveBeenCalled();
+    expect(screen.queryByText(pausedHint)).toBeNull();
+    fireEvent.click(motionSwitch);
     await waitFor(() => expect(document.documentElement.classList.contains("reduced-motion")).toBe(true));
+    expect(await screen.findByText(pausedHint)).toBeTruthy();
     play.mockClear();
     act(() => { hidden = true; document.dispatchEvent(new Event("visibilitychange")); });
     act(() => { hidden = false; document.dispatchEvent(new Event("visibilitychange")); });
     expect(play).not.toHaveBeenCalled();
+    fireEvent.click(motionSwitch);
+    await waitFor(() => expect(document.documentElement.classList.contains("reduced-motion")).toBe(false));
+    await waitFor(() => expect(screen.queryByText(pausedHint)).toBeNull());
+    expect(play).toHaveBeenCalled();
     pause.mockClear();
     cleanup();
     expect(pause).toHaveBeenCalled();
-    expect(removeMotionListener).toHaveBeenCalledWith("change", expect.any(Function));
+    expect(motionListeners.size).toBe(0);
   });
   it("handles a rejected play promise without interrupting launcher controls", async () => {
     vi.mocked(HTMLMediaElement.prototype.play).mockRejectedValue(new Error("Playback is blocked"));

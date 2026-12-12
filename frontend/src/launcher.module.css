@@ -895,11 +895,6 @@ body {
     font-size: 13px;
   }
 }
-@media (prefers-reduced-motion: reduce) {
-  .background {
-    visibility: hidden;
-  }
-}
 :global(html.reduced-motion) .background {
   visibility: hidden;
 }

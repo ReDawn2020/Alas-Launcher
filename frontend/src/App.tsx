@@ -63,7 +63,6 @@ export function App({ defaultAccentColor = "#4cc2ff" }: { defaultAccentColor?: s
   const video = useRef<HTMLVideoElement>(null);
   const [localeOverride, setLocaleOverride] = useState<string | null>(null);
   const [reducedMotion, setReducedMotion] = useState(false);
-  const [systemReducedMotion, setSystemReducedMotion] = useState(false);
   const [audioEnabled, setAudioEnabled] = useState(false);
   const [disableBackgroundVideo, setDisableBackgroundVideo] = useState(false);
   const [mediaPrefsLoaded, setMediaPrefsLoaded] = useState(false);
@@ -147,16 +146,15 @@ export function App({ defaultAccentColor = "#4cc2ff" }: { defaultAccentColor?: s
       cleanup?.();
     };
   }, []);
-  // Rust 用 Page Visibility 同步隐藏/最小化；恢复可见时仍尊重系统与设置中的减弱动效。
+  // Rust 用 Page Visibility 同步隐藏/最小化；背景视频只遵守启动器的减弱动效开关，
+  // 避免系统动画偏好覆盖用户在此处明确选择的播放设置。
   // 手动写 muted property，避免 WebView 对 React 静音属性处理不一致。
   useEffect(() => {
-    const motion = window.matchMedia("(prefers-reduced-motion: reduce)");
     const element = video.current;
     const sync = () => {
-      setSystemReducedMotion(motion.matches);
       if (!element) return;
       element.muted = !audioEnabled;
-      if (document.hidden || motion.matches || reducedMotion || disableBackgroundVideo) {
+      if (document.hidden || reducedMotion || disableBackgroundVideo) {
         element.pause();
       } else {
         void element.play().catch(() => {});
@@ -164,10 +162,8 @@ export function App({ defaultAccentColor = "#4cc2ff" }: { defaultAccentColor?: s
     };
     sync();
     document.addEventListener("visibilitychange", sync);
-    motion.addEventListener("change", sync);
     return () => {
       document.removeEventListener("visibilitychange", sync);
-      motion.removeEventListener("change", sync);
       element?.pause();
     };
   }, [mediaPrefsLoaded, reducedMotion, audioEnabled, disableBackgroundVideo, videoSrc]);
@@ -670,7 +666,7 @@ export function App({ defaultAccentColor = "#4cc2ff" }: { defaultAccentColor?: s
           customBackgroundVideoLabel={t("settings_custom_background_video")}
           backgroundVideoStatus={videoFailed
             ? t("settings_background_video_failed")
-            : !disableBackgroundVideo && (reducedMotion || systemReducedMotion)
+            : !disableBackgroundVideo && reducedMotion
               ? t("settings_background_video_paused")
               : undefined}
           disableBackgroundVideoLabel={t("settings_disable_background_video")}
