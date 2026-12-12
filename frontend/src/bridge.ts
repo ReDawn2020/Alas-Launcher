@@ -14,6 +14,11 @@ import { resolveSettings } from "./settings";
 export const native = "__TAURI_INTERNALS__" in window;
 /** 设置保存成功后在页面内广播，供主题与背景等全局偏好即时刷新。 */
 export const SETTINGS_CHANGED_EVENT = "launcher-settings-changed";
+export interface SettingsChangedDetail {
+  settings: LauncherSettings;
+  /** 用户重新导入同一路径时才使图片缓存失效。 */
+  refreshImage?: boolean;
+}
 const preview = import.meta.env.DEV && !native;
 let simulated: Snapshot = {
   sequence: 1,

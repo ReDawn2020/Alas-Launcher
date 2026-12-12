@@ -47,7 +47,8 @@ a[data-fui-focus-visible] {
   overflow: visible;
 }
 
-[data-fui-focus-visible]::after {
+/* 托盘菜单自行区分 pointer / keyboard，并使用贴内侧的环。 */
+[data-fui-focus-visible]:not(:where([data-tray-menu] *))::after {
   content: "" !important;
   position: absolute !important;
   pointer-events: none !important;
@@ -89,12 +90,12 @@ a[data-fui-focus-visible] {
 }
 
 /* 减弱动态效果：App 在 html 上切换 reduced-motion 类，环保留不转。 */
-.reduced-motion [data-fui-focus-visible]::after {
+.reduced-motion [data-fui-focus-visible]:not(:where([data-tray-menu] *))::after {
   animation: none !important;
 }
 
 @media (prefers-reduced-motion: reduce) {
-  [data-fui-focus-visible]::after {
+  [data-fui-focus-visible]:not(:where([data-tray-menu] *))::after {
     animation: none !important;
   }
 }

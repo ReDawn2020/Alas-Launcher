@@ -37,6 +37,7 @@ export function TrayMenu() {
   const [motion, setMotion] = useState(true);
   const [instances, setInstances] = useState<InstanceInfo[]>([]);
   const [opened, setOpened] = useState(0);
+  const [input, setInput] = useState<"pointer" | "keyboard">("pointer");
   const t = translator(locale);
 
   useEffect(() => {
@@ -57,7 +58,10 @@ export function TrayMenu() {
         unlisten = await listen<TrayView>("tray-menu://show", (event) => {
           receivedDisplay = true;
           apply(event.payload);
-          if (event.payload.opening) setOpened((value) => value + 1);
+          if (event.payload.opening) {
+            setInput("pointer");
+            setOpened((value) => value + 1);
+          }
         });
         if (disposed) { unlisten(); return; }
         const initial = await command<TrayView>("tray_menu_ready");
@@ -76,12 +80,25 @@ export function TrayMenu() {
   }, []);
 
   useEffect(() => {
-    const focusFirst = () => menu.current?.querySelector<HTMLButtonElement>('[role="menuitem"]')?.focus();
-    focusFirst();
-    // 显示快照可能在隐藏状态提交；原生窗口获得焦点时再同步一次。
-    window.addEventListener("focus", focusFirst);
-    return () => window.removeEventListener("focus", focusFirst);
+    menu.current?.querySelector<HTMLButtonElement>('[role="menuitem"]')?.focus();
   }, [opened]);
+
+  useEffect(() => {
+    // 原生获焦或缓存移除当前项时补焦；已有菜单焦点不抢回首页。
+    if (!menu.current?.contains(document.activeElement)) {
+      menu.current?.querySelector<HTMLButtonElement>('[role="menuitem"]')?.focus();
+    }
+  }, [instances]);
+
+  useEffect(() => {
+    const restoreFocus = () => {
+      if (!menu.current?.contains(document.activeElement)) {
+        menu.current?.querySelector<HTMLButtonElement>('[role="menuitem"]')?.focus();
+      }
+    };
+    window.addEventListener("focus", restoreFocus);
+    return () => window.removeEventListener("focus", restoreFocus);
+  }, []);
 
   useEffect(() => {
     const block = (event: MouseEvent) => event.preventDefault();
@@ -91,7 +108,12 @@ export function TrayMenu() {
         void command("tray_menu_hide").catch(() => {});
         return;
       }
+      if (["Enter", " "].includes(event.key)) {
+        setInput("keyboard");
+        return;
+      }
       if (!["ArrowDown", "ArrowUp", "Home", "End", "Tab"].includes(event.key)) return;
+      setInput("keyboard");
       const entries = Array.from(menu.current?.querySelectorAll<HTMLButtonElement>('[role="menuitem"]') ?? []);
       if (!entries.length) return;
       event.preventDefault();
@@ -122,6 +144,10 @@ export function TrayMenu() {
       role="menu"
       aria-label="ALAS++"
       data-motion={motion ? "on" : "off"}
+      data-input={input}
+      data-tray-menu
+      onPointerMove={() => setInput("pointer")}
+      onPointerDown={() => setInput("pointer")}
       style={motion ? undefined : { animation: "none" }}
     >
       {items.map((item) => {

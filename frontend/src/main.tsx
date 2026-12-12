@@ -5,7 +5,7 @@ import { App } from "./App";
 import { ConnectionWindow } from "./ConnectionWindow";
 import { CrashWindow } from "./CrashWindow";
 import { TrayMenu } from "./TrayMenu";
-import { command, SETTINGS_CHANGED_EVENT } from "./bridge";
+import { command, SETTINGS_CHANGED_EVENT, type SettingsChangedDetail } from "./bridge";
 import type { LauncherSettings } from "./types";
 import { defaultAccent, makeTheme } from "./theme";
 // 全局 NS2 彩虹焦点环：覆盖 Fluent 组件默认的深色焦点框。
@@ -40,7 +40,12 @@ function FluentShell({ children }: { children: ReactNode | ((light: boolean) => 
   }, []);
   const [accent, setAccent] = useState<string | null>(null);
   useEffect(() => {
-    const refresh = () => {
+    const refresh = (event?: Event) => {
+      const detail = (event as CustomEvent<SettingsChangedDetail> | undefined)?.detail;
+      if (detail?.settings) {
+        setAccent(detail.settings.accentColor ?? null);
+        return;
+      }
       void command<LauncherSettings>("settings_get")
         .then((settings) => setAccent(settings?.accentColor ?? null))
         .catch(() => {});

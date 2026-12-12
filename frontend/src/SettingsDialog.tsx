@@ -43,7 +43,7 @@ import {
   Switch,
   type ColorPickerProps,
 } from "@fluentui/react-components";
-import { command, SETTINGS_CHANGED_EVENT } from "./bridge";
+import { command, SETTINGS_CHANGED_EVENT, type SettingsChangedDetail } from "./bridge";
 import { TinyColor } from "@ctrl/tinycolor";
 import type { LauncherSettings, RepositoryDirectory, RepositorySettings, UpdateStatus } from "./types";
 import { resolveSettings } from "./settings";
@@ -266,7 +266,7 @@ export function SettingsDialog({
       disposed = true;
     };
   }, []);
-  const persistSettings = async (next: LauncherSettings, previous: LauncherSettings) => {
+  const persistSettings = async (next: LauncherSettings, previous: LauncherSettings, refreshImage = false) => {
     try {
       const result = await command<LauncherSettings>("settings_set", { settings: next });
       const saved = resolveSettings(result ?? next);
@@ -275,7 +275,9 @@ export function SettingsDialog({
       onReducedMotionChange?.(saved.reducedMotion);
       onAudioChange?.(saved.audioEnabled);
       onDisableBackgroundVideoChange?.(saved.disableBackgroundVideo);
-      window.dispatchEvent(new Event(SETTINGS_CHANGED_EVENT));
+      window.dispatchEvent(new CustomEvent<SettingsChangedDetail>(SETTINGS_CHANGED_EVENT, {
+        detail: { settings: saved, refreshImage },
+      }));
       return saved;
     } catch (error) {
       setSettings(previous);
@@ -308,7 +310,7 @@ export function SettingsDialog({
             : { customBackgroundVideo: path, disableBackgroundVideo: false }),
         };
         setSettings(next);
-        const saved = await persistSettings(next, settings);
+        const saved = await persistSettings(next, settings, kind === "image");
         if (saved && kind === "video") {
           onCustomBackgroundVideoChange?.(saved.customBackgroundVideo);
         }

@@ -359,6 +359,27 @@ describe("background media", () => {
     await mount();
     expect(video()).toBeNull();
   });
+  it("reuses saved settings without extra reads or reloading an unchanged custom image and video", async () => {
+    enableNativeAssets();
+    mockSettings(resolveSettings({ customBackgroundImage: "C:/backgrounds/still.webp", customBackgroundVideo: "C:/backgrounds/loop.mp4" }));
+    await mount();
+    await openSettings();
+    const image = poster();
+    const imageSrc = image.src;
+    const element = video();
+    const videoSrc = element.src;
+    const reads = bridge.command.mock.calls.filter(([name]) => name === "settings_get").length;
+    const toggle = screen.getByRole("switch", { name: "Start the service on launch" });
+    fireEvent.click(toggle);
+    await waitFor(() => expect(toggle).toHaveProperty("disabled", false));
+    await waitFor(() => expect(bridge.command).toHaveBeenCalledWith("settings_set", { settings: resolveSettings({ customBackgroundImage: "C:/backgrounds/still.webp", customBackgroundVideo: "C:/backgrounds/loop.mp4", autoStartService: true }) }));
+    expect(bridge.command.mock.calls.filter(([name]) => name === "settings_get")).toHaveLength(reads);
+    expect(poster()).toBe(image);
+    expect(image.src).toBe(imageSrc);
+    expect(video()).toBe(element);
+    expect(element.src).toBe(videoSrc);
+    expect(element.poster).toBe(imageSrc);
+  });
   it("switches a playing video to the selected image, refreshes reused paths, and restores the built-in image on clear", async () => {
     enableNativeAssets();
     const path = "C:/backgrounds/custom.webp";

@@ -38,8 +38,13 @@
   outline: none;
 }
 
-/* Tab 焦点环：贴着菜单项的 2px 彩虹描边循环转动（仅键盘焦点显示）。 */
-.item:focus-visible::after {
+/* 原生 focus 和 Fluent 属性不代表用户在用键盘；指针操作保留真实焦点但隐藏环。 */
+.menu[data-input="pointer"] .item::after {
+  content: none !important;
+}
+
+/* 键盘焦点环：贴着菜单项的 2px 彩虹描边循环转动。 */
+.menu[data-input="keyboard"] .item:focus::after {
   content: "";
   position: absolute;
   inset: 3px;
@@ -83,12 +88,12 @@
 }
 
 /* 减弱动态效果（设置项或系统偏好）：环保留但停止转动。 */
-.menu[data-motion="off"] .item::after {
+.menu[data-motion="off"] .item:focus::after {
   animation: none;
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .item::after {
+  .menu[data-input="keyboard"] .item:focus::after {
     animation: none;
   }
 }

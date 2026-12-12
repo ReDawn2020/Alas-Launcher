@@ -22,7 +22,7 @@ import {
   Wrench16Filled,
   Wrench16Regular,
 } from "@fluentui/react-icons";
-import { command, getContext, native, SETTINGS_CHANGED_EVENT, subscribe } from "./bridge";
+import { command, getContext, native, SETTINGS_CHANGED_EVENT, subscribe, type SettingsChangedDetail } from "./bridge";
 import { translator, type Key } from "./i18n";
 import { acceptSnapshot, busy, displayPhase, type Context, type LauncherSettings, type Snapshot } from "./types";
 
@@ -99,23 +99,30 @@ export function App({ defaultAccentColor = "#4cc2ff" }: { defaultAccentColor?: s
         }
       })
       .catch((e) => setBridgeError(String(e)));
-    // 恢复语言、动效、音轨偏好与自定义背景；设置事件触发时也刷新缓存版本。
-    const loadSettings = () => {
+    // 保存事件已有完整快照；无快照的旧事件仍回退到读取数据库。
+    const applySettings = (s: LauncherSettings, refreshImage = false) => {
+      if (disposed) return;
+      setLocaleOverride(s?.language ?? null);
+      setReducedMotion(!!s?.reducedMotion);
+      setAudioEnabled(!!s?.audioEnabled);
+      setDisableBackgroundVideo(!!s?.disableBackgroundVideo);
+      setCustomBackgroundImage(s?.customBackgroundImage ?? null);
+      const path = s?.customBackgroundVideo ?? null;
+      setCustomBackgroundVideo((current) => current.path === path ? current : {
+        path,
+        revision: Math.max(Date.now(), current.revision + 1),
+      });
+      if (refreshImage) setBackgroundRevision((revision) => revision + 1);
+      setMediaPrefsLoaded(true);
+    };
+    const loadSettings = (event?: Event) => {
+      const detail = (event as CustomEvent<SettingsChangedDetail> | undefined)?.detail;
+      if (detail?.settings) {
+        applySettings(detail.settings, detail.refreshImage);
+        return;
+      }
       command<LauncherSettings>("settings_get")
-        .then((s) => {
-          if (disposed) return;
-          setLocaleOverride(s?.language ?? null);
-          setReducedMotion(!!s?.reducedMotion);
-          setAudioEnabled(!!s?.audioEnabled);
-          setDisableBackgroundVideo(!!s?.disableBackgroundVideo);
-          setCustomBackgroundImage(s?.customBackgroundImage ?? null);
-          const path = s?.customBackgroundVideo ?? null;
-          setCustomBackgroundVideo((current) => current.path === path ? current : {
-            path,
-            revision: Math.max(Date.now(), current.revision + 1),
-          });
-          setBackgroundRevision((revision) => revision + 1);
-        })
+        .then((s) => applySettings(s))
         .catch(() => {
           /* 设置读取失败时沿用系统语言与默认偏好 */
         })
@@ -672,7 +679,7 @@ export function App({ defaultAccentColor = "#4cc2ff" }: { defaultAccentColor?: s
           disableBackgroundVideoLabel={t("settings_disable_background_video")}
           audioEnabledLabel={t("settings_audio")}
           onCustomBackgroundVideoChange={(path) => {
-            // 相同扩展名的导入文件复用路径，重新选择时仍需刷新媒体缓存。
+            // 显式重选可重试先前失败的解码；普通设置保存不刷新视频。
             setCustomBackgroundVideo((current) => ({
               path,
               revision: Math.max(Date.now(), current.revision + 1),

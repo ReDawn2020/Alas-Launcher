@@ -48,13 +48,19 @@ export function ErrorDialog({
   const [progress, setProgress] = useState<{ done: number; total: number } | null>(null);
   useEffect(() => {
     let disposed = false;
+    let unlisten: (() => void) | undefined;
     void subscribeLogArchiveProgress((p) => {
       if (!disposed) setProgress(p);
-    }).then((unlisten) => {
-      if (disposed) unlisten();
-    });
+    })
+      .then((cleanup) => {
+        if (disposed) cleanup();
+        else unlisten = cleanup;
+      })
+      .catch(() => undefined);
     return () => {
       disposed = true;
+      unlisten?.();
+      unlisten = undefined;
     };
   }, []);
   const download = async () => {

@@ -10,6 +10,7 @@ interface TestTrayView {
   locale: string;
   reducedMotion: boolean;
   instances: { name: string; status: string }[];
+  opening?: boolean;
 }
 const initial = (): TestTrayView => ({ locale: "en", reducedMotion: false, instances: [] });
 let receive: (event: { payload: TestTrayView }) => void;
@@ -76,12 +77,60 @@ describe("Fluent tray popup", () => {
     expect(bridge.command).toHaveBeenCalledWith("tray_menu_hide");
   });
 
+  it("shows focus only for keyboard navigation, preserves it on refresh and resets it on pointer input or reopening", async () => {
+    await mount();
+    expect(screen.getByRole("menu").getAttribute("data-input")).toBe("pointer");
+    fireEvent.focus(window);
+    expect(document.activeElement).toBe(screen.getByRole("menuitem", { name: "Home" }));
+    expect(screen.getByRole("menu").getAttribute("data-input")).toBe("pointer");
+    fireEvent.keyDown(window, { key: "ArrowDown" });
+    const toggle = screen.getByRole("menuitem", { name: "Show / Hide" });
+    expect(document.activeElement).toBe(toggle);
+    expect(screen.getByRole("menu").getAttribute("data-input")).toBe("keyboard");
+    fireEvent.focus(window);
+    expect(document.activeElement).toBe(toggle);
+    expect(screen.getByRole("menu").getAttribute("data-input")).toBe("keyboard");
+    act(() => receive({ payload: { ...initial(), instances: [{ name: "alas", status: "running" }], opening: false } }));
+    expect(document.activeElement).toBe(toggle);
+    expect(screen.getByRole("menu").getAttribute("data-input")).toBe("keyboard");
+    fireEvent.pointerMove(toggle);
+    expect(screen.getByRole("menu").getAttribute("data-input")).toBe("pointer");
+    expect(document.activeElement).toBe(toggle);
+    fireEvent.keyDown(window, { key: "Tab" });
+    expect(screen.getByRole("menu").getAttribute("data-input")).toBe("keyboard");
+    fireEvent.pointerDown(screen.getByRole("menuitem", { name: "Home" }));
+    expect(screen.getByRole("menu").getAttribute("data-input")).toBe("pointer");
+    fireEvent.keyDown(window, { key: "Home" });
+    expect(screen.getByRole("menu").getAttribute("data-input")).toBe("keyboard");
+    act(() => receive({ payload: { ...initial(), opening: true } }));
+    expect(screen.getByRole("menu").getAttribute("data-input")).toBe("pointer");
+    expect(document.activeElement).toBe(screen.getByRole("menuitem", { name: "Home" }));
+  });
+
   it("keeps the selected item focused when cached instances refresh", async () => {
     await mount();
     const toggle = screen.getByRole("menuitem", { name: "Show / Hide" });
     toggle.focus();
     act(() => receive({ payload: { ...initial(), instances: [{ name: "alas", status: "running" }] } }));
     expect(document.activeElement).toBe(toggle);
+  });
+
+  it("restores focus when refresh removes the selected instance without resetting keyboard input", async () => {
+    await mount();
+    act(() => receive({ payload: { ...initial(), instances: [{ name: "alas", status: "running" }] } }));
+    fireEvent.keyDown(window, { key: "ArrowDown" });
+    fireEvent.keyDown(window, { key: "ArrowDown" });
+    expect(document.activeElement).toBe(screen.getByRole("menuitem", { name: /alas/ }));
+    act(() => receive({ payload: { ...initial(), opening: false } }));
+    const home = screen.getByRole("menuitem", { name: "Home" });
+    expect(document.activeElement).toBe(home);
+    expect(screen.getByRole("menu").getAttribute("data-input")).toBe("keyboard");
+    fireEvent.pointerMove(home);
+    expect(fireEvent.keyDown(home, { key: "Enter" })).toBe(true);
+    expect(screen.getByRole("menu").getAttribute("data-input")).toBe("keyboard");
+    fireEvent.pointerMove(home);
+    expect(fireEvent.keyDown(home, { key: " " })).toBe(true);
+    expect(screen.getByRole("menu").getAttribute("data-input")).toBe("keyboard");
   });
 
   it("removes the display listener on unmount", async () => {
