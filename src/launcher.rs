@@ -465,7 +465,7 @@ impl Launcher {
         let controller = self.clone();
         thread::spawn(move || {
             let result = (|| {
-                setup_azurpilot_repo(
+                let environment = setup_azurpilot_repo(
                     |u| controller.publish(task, u),
                     cancel.clone(),
                     controller.skip_update,
@@ -482,7 +482,7 @@ impl Launcher {
                     task,
                     SplashUpdate::loading(t!("splash.starting"), t!("splash.starting_backend"), 97),
                 );
-                let backend = ManagedBackend::new_cancellable(&config, &cancel)?;
+                let backend = ManagedBackend::new_cancellable(&config, &cancel, environment)?;
                 // Prevent cancellation racing with adoption of a newly spawned backend.
                 {
                     let mut model = controller.model.lock().unwrap();
@@ -559,7 +559,9 @@ impl Launcher {
             stop.clone(),
             handler,
         );
-        let streams = vec![worker];
+        let environment = self.lock_backend().as_ref().and_then(|(_, backend)| backend.environment());
+        let cleanup_worker = self.start_environment_cleanup(task, stop.clone(), channel.clone(), environment);
+        let streams = vec![worker, cleanup_worker];
         *self.lock_session() = Some(Session {
             task,
             streams,
@@ -584,6 +586,57 @@ impl Launcher {
                 }
             }
         });
+    }
+
+    fn start_environment_cleanup(
+        self: &Arc<Self>, task: u64, stop: Arc<AtomicBool>, channel: Arc<LauncherChannel>,
+        environment: Option<crate::environment_cleanup::EnvironmentUse>,
+    ) -> thread::JoinHandle<()> {
+        let controller = self.clone();
+        thread::spawn(move || {
+            let Some(environment) = environment else { return; };
+            let deadline = Instant::now() + Duration::from_secs(5 * 60);
+            let mut ready_since = None;
+            while !stop.load(Ordering::SeqCst) && Instant::now() < deadline {
+                let running = {
+                    let model = controller.lock_model();
+                    if model.exiting || model.cancel.load(Ordering::SeqCst) || model.view.task_id != task
+                        || !model.view.backend_running || matches!(model.view.phase, Phase::Stopping | Phase::Cancelling | Phase::Error) {
+                        return;
+                    }
+                    !model.active && model.view.phase == Phase::Running
+                };
+                let stable = if running && channel.is_ready() {
+                    ready_since.get_or_insert_with(Instant::now).elapsed() >= Duration::from_secs(2)
+                } else {
+                    ready_since = None;
+                    false
+                };
+                if stable && crate::environment_cleanup::webui_page_ready(controller.port, &stop) {
+                    let still_running = || {
+                        if stop.load(Ordering::SeqCst) || !channel.is_ready() { return false; }
+                        {
+                            let model = controller.lock_model();
+                            if model.exiting || model.active || model.cancel.load(Ordering::SeqCst) || model.view.task_id != task
+                                || !model.view.backend_running || model.view.phase != Phase::Running {
+                                return false;
+                            }
+                        }
+                        controller.lock_backend().as_mut().is_some_and(|(id, backend)| {
+                            *id == task && matches!(backend.try_wait(), Ok(None))
+                        })
+                    };
+                    if let Err(error) = crate::environment_cleanup::cleanup_after_success(&environment, &stop, still_running) {
+                        if !stop.load(Ordering::SeqCst) { warn!("Private environment cleanup deferred: {error:#}"); }
+                    }
+                    return;
+                }
+                thread::sleep(Duration::from_millis(250));
+            }
+            if !stop.load(Ordering::SeqCst) {
+                info!("Kept previous environments because backend readiness was not confirmed");
+            }
+        })
     }
 
     fn unexpected_exit(&self, task: u64, exit_code: Option<i32>) {

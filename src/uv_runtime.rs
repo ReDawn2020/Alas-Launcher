@@ -165,10 +165,10 @@ fn sync_command(uv: &Path, root: &Path, environment: &Path, tools: &Path,
     command
 }
 
-pub(crate) fn configure_python_child(command: &mut Command, private: &Path, fingerprint: &str) {
+pub(crate) fn configure_python_child(command: &mut Command, environment: &Path) {
     let tools = components::tools_dir();
     isolate_uv_environment(command);
-    command.env("UV_PROJECT_ENVIRONMENT", environment(private, fingerprint))
+    command.env("UV_PROJECT_ENVIRONMENT", environment)
         .env("UV_PYTHON_INSTALL_DIR", tools.join("tools/python"))
         .env("UV_CACHE_DIR", tools.join("tools/uv-cache"))
         .env("ALAS_UV", tools.join(format!("tools/uv/{UV_VERSION}/{}", if cfg!(windows) { "uv.exe" } else { "uv" })));
@@ -226,13 +226,13 @@ fn preserve_unusable_environment(private: &Path, name: &str, cancel: &AtomicBool
     Ok(Some(backup))
 }
 
-pub(crate) fn prepare(root: &Path, private: &Path, sources: &Preferences,
+pub(crate) fn prepare(root: &Path, private: &Path, fingerprint: &str, usage: &crate::environment_cleanup::EnvironmentUse, sources: &Preferences,
     cancel: Arc<AtomicBool>, force: bool) -> Result<PathBuf> {
     let uv = ensure_uv(sources, cancel.clone())?;
-    let fingerprint = fingerprint(root);
     let name = format!("uv-{}", &fingerprint[..20]);
     let environment = components::secure_target(private, &name)?;
     fs::create_dir_all(private)?;
+    usage.ensure_modifiable()?;
     preserve_unusable_environment(private, &name, &cancel, force)?;
     let preferred = env::var_os("ALAS_PYTHON").map(PathBuf::from);
     let tools = components::tools_dir();
@@ -241,6 +241,7 @@ pub(crate) fn prepare(root: &Path, private: &Path, sources: &Preferences,
     for mirror in python_mirrors(sources) {
         ensure_not_cancelled(&cancel)?;
         let mut command = sync_command(&uv, root, &environment, &tools, sources, mirror, preferred.as_deref());
+        usage.ensure_modifiable()?;
         if crate::setup::run_status_command(&mut command, &cancel)?.success() {
             let python = python(&environment);
             if !python.is_file() { bail!(rust_i18n::t!("uv_runtime.missing_python").to_string()); }
@@ -401,7 +402,7 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let mut command = Command::new("python");
         for key in ["Uv_Frozen", "uv_offline", "UV_CONFIG_FILE"] { command.env(key, "external"); }
-        configure_python_child(&mut command, temp.path(), &"a".repeat(64));
+        configure_python_child(&mut command, &temp.path().join("uv-current"));
         let variables = command.get_envs().collect::<std::collections::HashMap<_, _>>();
         for key in ["Uv_Frozen", "uv_offline", "UV_CONFIG_FILE"] {
             assert_eq!(variables.get(std::ffi::OsStr::new(key)), Some(&None));

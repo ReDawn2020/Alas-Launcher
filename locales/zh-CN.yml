@@ -446,6 +446,8 @@ components:
   bootstrap_failed: "下载 %{file} 失败：%{error}"
 
 uv_runtime:
+  environment_in_use: "此 Python 环境正在被其他启动器使用，或暂时无法锁定。请停止相关服务后重试；已有环境已保留"
+  unsafe_environment_path: "私有环境路径包含目录链接或不是普通目录，已停止操作以保护现有文件"
   unsupported_arch: "此系统架构暂不支持自动准备 uv"
   archive_invalid: "uv 安装包的程序入口无效或不完整"
   download_failed: "无法获取已校验的 uv 引导工具，请检查下载源或代理后重试"

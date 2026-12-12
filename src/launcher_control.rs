@@ -32,10 +32,16 @@ pub struct LauncherChannel {
     sender: mpsc::SyncSender<Outgoing>,
     stop: Arc<AtomicBool>,
     socket: Mutex<Option<TcpStream>>,
+    ready: AtomicBool,
     counter: AtomicU64,
 }
 
 impl LauncherChannel {
+    /// 仅当前连接完成认证 hello 且会话尚未关闭时返回 true。
+    pub(crate) fn is_ready(&self) -> bool {
+        self.ready.load(Ordering::SeqCst) && !self.stop.load(Ordering::SeqCst)
+    }
+
     pub fn login_ticket(&self) -> Result<String> {
         let (reply, receiver) = mpsc::channel();
         let request = Outgoing {
@@ -63,6 +69,7 @@ impl LauncherChannel {
 
     pub fn close(&self) {
         self.stop.store(true, Ordering::SeqCst);
+        self.ready.store(false, Ordering::SeqCst);
         if let Some(socket) = self.socket.lock().unwrap().as_ref() {
             let _ = socket.shutdown(Shutdown::Both);
         }
@@ -80,6 +87,7 @@ pub fn start_launcher_channel(
         sender,
         stop,
         socket: Mutex::new(None),
+        ready: AtomicBool::new(false),
         counter: AtomicU64::new(1),
     });
     let worker = channel.clone();
@@ -147,6 +155,7 @@ fn run_connection(
     notifications: &mut VecDeque<String>,
     completed: &mut VecDeque<(String, String, Value)>,
 ) -> Result<()> {
+    channel.ready.store(false, Ordering::SeqCst);
     let address = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
     let stream = TcpStream::connect_timeout(&address, Duration::from_secs(1))?;
     stream.set_read_timeout(Some(Duration::from_secs(1)))?;
@@ -269,6 +278,7 @@ fn run_connection(
                         } => {
                             if id == "hello" {
                                 if !ok
+                                    || error.is_some()
                                     || result
                                         .as_ref()
                                         .and_then(|v| v.get("protocolVersion"))
@@ -278,6 +288,7 @@ fn run_connection(
                                     bail!("launcher protocol rejected");
                                 }
                                 ready = true;
+                                channel.ready.store(true, Ordering::SeqCst);
                             } else if let Some(outgoing) = pending.remove(&id) {
                                 let result = if ok && error.is_none() {
                                     result.context("missing launcher result")
@@ -365,6 +376,7 @@ fn run_connection(
         let _ = socket.close(None);
         Ok(())
     })();
+    channel.ready.store(false, Ordering::SeqCst);
     for (_, outgoing) in pending {
         let _ = outgoing.reply.send(Err(anyhow!("launcher disconnected")));
     }

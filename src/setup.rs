@@ -129,7 +129,8 @@ fn isolate_python_child_environment_for(command: &mut Command, root: &Path, pyth
     command.env("PYTHONNOUSERSITE", "1").env("PYTHONDONTWRITEBYTECODE", "1").env("PYTHONUTF8", "1");
     command.current_dir(root);
     if crate::uv_runtime::is_project(root) {
-        crate::uv_runtime::configure_python_child(command, private, &fingerprint(root));
+        let environment = python.parent().and_then(Path::parent).unwrap_or(private);
+        crate::uv_runtime::configure_python_child(command, environment);
     }
     let mut paths = Vec::new();
     if let Some(parent) = python.parent() {
@@ -219,22 +220,32 @@ fn conda_channels(sources: &Preferences) -> Vec<&'static str> {
     if primary != "https://conda.anaconda.org/conda-forge" { channels.push("https://conda.anaconda.org/conda-forge"); }
     channels
 }
-fn prepare_python(root: &Path, sources: &Preferences, cancel: Arc<AtomicBool>, progress: &mut impl FnMut(SplashUpdate), force: bool) -> Result<PathBuf> {
+struct PreparedPython {
+    path: PathBuf,
+    usage: Option<crate::environment_cleanup::EnvironmentUse>,
+}
+
+fn prepare_python(root: &Path, sources: &Preferences, cancel: Arc<AtomicBool>, progress: &mut impl FnMut(SplashUpdate), force: bool) -> Result<PreparedPython> {
+    let preparation = crate::environment_cleanup::Preparation::acquire(&repository::data_dir(), &repository::repository_key(root))?;
     if crate::uv_runtime::is_project(root) {
+        let fingerprint = fingerprint(root);
+        let environment = crate::uv_runtime::environment(&private_root_for(root), &fingerprint);
+        let usage = preparation.use_environment(environment.file_name().and_then(|name| name.to_str()).ok_or_else(|| anyhow!("missing environment name"))?)?;
         progress(SplashUpdate::loading(rust_i18n::t!("setup.preparing_env"), rust_i18n::t!("setup.uv_parsing"), 45));
-        let python = crate::uv_runtime::prepare(root, &private_root_for(root), sources, cancel.clone(), force)?;
+        let python = crate::uv_runtime::prepare(root, &private_root_for(root), &fingerprint, &usage, sources, cancel.clone(), force)?;
         if !usable_python(&python, root, &cancel)? { bail!(rust_i18n::t!("uv_runtime.probe_failed").to_string()); }
         save_python(python.clone(), root)?;
         info!("Prepared a locked private uv project environment");
-        return Ok(python);
+        return Ok(PreparedPython { path: python, usage: Some(usage) });
     }
     if !force {
         for candidate in candidates(root) {
+            let usage = preparation.use_python(&candidate)?;
             progress(SplashUpdate::loading(rust_i18n::t!("setup.checking_env"), rust_i18n::t!("setup.checking_python"), 35));
             if usable_python(&candidate, root, &cancel)? {
                 info!("Reusing a compatible Python runtime without changing installed packages");
                 save_python(candidate.clone(), root)?;
-                return Ok(candidate);
+                return Ok(PreparedPython { path: candidate, usage });
             }
         }
     }
@@ -242,6 +253,8 @@ fn prepare_python(root: &Path, sources: &Preferences, cancel: Arc<AtomicBool>, p
     progress(SplashUpdate::loading(rust_i18n::t!("setup.preparing_env"), rust_i18n::t!("setup.downloading_python_title"), 45));
     let mamba = components::ensure_micromamba(cancel.clone(), sources.normalized_proxy().as_deref())?;
     let environment = private_root().join("runtime");
+    let usage = preparation.use_environment("runtime")?;
+    usage.ensure_modifiable()?;
     fs::create_dir_all(private_root())?;
     if environment.exists() {
         if fs::symlink_metadata(&environment).is_ok_and(|meta| crate::fs_util::is_symlink_or_reparse_point(&meta)) { bail!("拒绝修复目录链接中的 Python 环境"); }
@@ -267,7 +280,7 @@ fn prepare_python(root: &Path, sources: &Preferences, cancel: Arc<AtomicBool>, p
     install_dependencies(&python, root, sources, &cancel)?;
     if !usable_python(&python, root, &cancel)? { bail!("新 Python 环境未通过实际导入检查，请查看依赖安装结果或指定已有环境"); }
     save_python(python.clone(), root)?;
-    Ok(python)
+    Ok(PreparedPython { path: python, usage: Some(usage) })
 }
 fn compatible_requirements(text: &str, legacy: bool, windows: bool) -> String {
     text.lines().filter_map(|line| {
@@ -440,7 +453,7 @@ fn build_frontend(python: &Path, sources: &Preferences, cancel: Arc<AtomicBool>,
     let root = azurpilot_repo_dir();
     build_frontend_at(&root, &private_root_for(&root), &components::tools_dir(), python, sources, cancel, progress, force)
 }
-pub fn setup_azurpilot_repo(mut progress: impl FnMut(SplashUpdate), cancel: Arc<AtomicBool>, skip: bool, settings: &Settings) -> Result<()> {
+pub fn setup_azurpilot_repo(mut progress: impl FnMut(SplashUpdate), cancel: Arc<AtomicBool>, skip: bool, settings: &Settings) -> Result<Option<crate::environment_cleanup::EnvironmentUse>> {
     let root = azurpilot_repo_dir();
     // 安装目录在本次进程中改过（还没重启）：提示重启，避免装到旧位置。
     if let Some(base) = crate::repository::stored_portable_root() {
@@ -476,16 +489,16 @@ pub fn setup_azurpilot_repo(mut progress: impl FnMut(SplashUpdate), cancel: Arc<
             reason
         );
     }
-    let python = prepare_python(&root, &settings.sources, cancel.clone(), &mut progress, false)?;
-    build_frontend(&python, &settings.sources, cancel.clone(), &mut progress, repository_updated)?;
+    let prepared = prepare_python(&root, &settings.sources, cancel.clone(), &mut progress, false)?;
+    build_frontend(&prepared.path, &settings.sources, cancel.clone(), &mut progress, repository_updated)?;
     progress(SplashUpdate::loading(rust_i18n::t!("setup.finishing"), rust_i18n::t!("setup.ready_to_launch"), 94));
-    Ok(())
+    Ok(prepared.usage)
 }
 pub fn repair_environment(mut progress: impl FnMut(SplashUpdate), cancel: Arc<AtomicBool>, sources: &Preferences) -> Result<()> {
     let root = azurpilot_repo_dir();
     components::repair(&root, &mut progress, cancel.clone(), sources)?;
-    let python = prepare_python(&root, sources, cancel.clone(), &mut progress, true)?;
-    build_frontend(&python, sources, cancel, &mut progress, false)
+    let prepared = prepare_python(&root, sources, cancel.clone(), &mut progress, true)?;
+    build_frontend(&prepared.path, sources, cancel, &mut progress, false)
 }
 
 #[cfg(test)]
@@ -518,9 +531,9 @@ mod tests {
         assert!(env::var_os("ALAS_LAUNCHER_DATA_DIR").is_some());
         let cancel = Arc::new(AtomicBool::new(false));
         let sources = Preferences::default();
-        let python = prepare_python(&root, &sources, cancel.clone(), &mut |_| {}, false).unwrap();
-        build_frontend(&python, &sources, cancel, &mut |_| {}, false).unwrap();
-        assert!(python.is_file());
+        let prepared = prepare_python(&root, &sources, cancel.clone(), &mut |_| {}, false).unwrap();
+        build_frontend(&prepared.path, &sources, cancel, &mut |_| {}, false).unwrap();
+        assert!(prepared.path.is_file());
         assert!(runtime_record().is_file());
     }
 

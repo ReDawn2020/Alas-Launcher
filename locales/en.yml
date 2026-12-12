@@ -447,6 +447,8 @@ components:
   bootstrap_failed: "Failed to download %{file}: %{error}"
 
 uv_runtime:
+  environment_in_use: "This Python environment is in use by another launcher or cannot currently be locked. Stop the related service and try again. Existing environments have been preserved"
+  unsafe_environment_path: "The private environment path contains a directory link or is not a regular directory. The operation was stopped to protect existing files"
   unsupported_arch: "Automatic uv setup is not yet supported on this system architecture"
   archive_invalid: "The executable in the uv package is invalid or incomplete"
   download_failed: "Unable to obtain a verified uv bootstrap tool. Check the download source or proxy and try again"

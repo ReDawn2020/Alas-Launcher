@@ -253,6 +253,8 @@ pub struct ManagedBackend {
     /// 进程组子进程句柄；`None` 表示已被 [`ManagedBackend::terminate`]
     /// 取走或从未成功拉起，此时 `Drop` 不再重复强杀。
     child: Option<BackendChild>,
+    environment: Option<crate::environment_cleanup::EnvironmentUse>,
+    cleanup_processes: Option<Vec<CapturedProcess>>,
 }
 
 /// `ManagedBackend` 的启动与终止逻辑。
@@ -276,6 +278,7 @@ impl ManagedBackend {
     pub fn new_cancellable(
         config: &WebuiLaunchConfig,
         cancel: &std::sync::atomic::AtomicBool,
+        environment: Option<crate::environment_cleanup::EnvironmentUse>,
     ) -> Result<Self> {
         crate::launcher::ensure_not_cancelled(cancel)?;
         kill_processes_using_port(config.port)?;
@@ -297,7 +300,7 @@ impl ManagedBackend {
         let child = command.group().create_no_window().spawn()?;
         #[cfg(windows)]
         let child = BackendChild::spawn(&mut command)?;
-        let mut res = Self { child: Some(child) };
+        let mut res = Self { child: Some(child), environment, cleanup_processes: None };
 
         // 就绪判定：对 127.0.0.1:{port} 的 TCP 三次握手成功即认为 WebUI 可用。
         let address = format!("127.0.0.1:{}", config.port).parse().unwrap();
@@ -326,10 +329,20 @@ impl ManagedBackend {
         Err(BackendStartupTimeout { port: config.port }.into())
     }
 
+    pub(crate) fn environment(&self) -> Option<crate::environment_cleanup::EnvironmentUse> {
+        self.environment.clone()
+    }
+
     pub(crate) fn try_wait(&mut self) -> std::io::Result<Option<ExitStatus>> {
         match self.child.as_mut() {
             Some(child) => child.try_wait(),
             None => Ok(None),
+        }
+    }
+
+    fn capture_cleanup_processes(&mut self) {
+        if self.cleanup_processes.is_none() {
+            self.cleanup_processes = Some(capture_owned_python(std::process::id()));
         }
     }
 
@@ -343,6 +356,8 @@ impl ManagedBackend {
     ///
     /// 强杀或回收退出状态失败（例如句柄已失效、等待被中断）时返回错误。
     pub fn terminate(&mut self) -> Result<ExitStatus> {
+        // 第一次停止时即固定目标；Drop 不得稍后把新会话加入旧回收线程。
+        self.capture_cleanup_processes();
         // take() 让 self.child 变为 None：无论后续成败，本函数只会执行一次，
         // Drop 也不会再对同一进程重复 kill。
         if let Some(mut child) = self.child.take() {
@@ -549,15 +564,112 @@ fn local_address_uses_port(address: &str, port: u16) -> bool {
         == Some(port)
 }
 
-/// 兜底回收：无论 `ManagedBackend` 因何种路径被丢弃，都确保 gui.py 不残留。
-///
-/// `Drop` 在正常返回、错误传播与 panic 展开等所有路径上都会执行，因此即使
-/// 启动中途失败（例如端口等待超时、调用方提前丢弃句柄），已拉起的子进程
-/// 也会在此被终止。除直接 `kill` 进程组外，还会扫描全系统进程表，按
-/// AP / ALAS 双 PID 标记找出"归属当前启动器、但句柄已随失败路径
-/// 丢失"的子进程一并回收，这是防止进程泄漏的最后防线。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CapturedProcess {
+    pid: sysinfo::Pid,
+    start_time: u64,
+}
+
+fn cleanup_refresh_kind() -> sysinfo::ProcessRefreshKind {
+    sysinfo::ProcessRefreshKind::nothing().with_environ(sysinfo::UpdateKind::Always)
+}
+
+/// 只同步捕获此时已存在的 owned Python；后台不得重新扫描并扩充目标。
+fn capture_owned_python(launcher_pid: u32) -> Vec<CapturedProcess> {
+    let system = sysinfo::System::new_with_specifics(
+        sysinfo::RefreshKind::nothing().with_processes(cleanup_refresh_kind()),
+    );
+    system.processes().values().filter(|process| {
+        process.pid().as_u32() != launcher_pid
+            && process.name().to_string_lossy().to_ascii_lowercase().contains("python")
+            && backend_env::is_managed_child(process.environ(), launcher_pid)
+    }).map(|process| CapturedProcess {
+        pid: process.pid(), start_time: process.start_time(),
+    }).collect()
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum CapturedAction {
+    Finished,
+    Kill,
+    Wait,
+}
+
+fn captured_action(expected: u64, observed: u64, zombie: bool, managed: bool) -> CapturedAction {
+    if expected != 0 && observed != 0 && expected != observed {
+        return CapturedAction::Finished;
+    }
+    if zombie { return CapturedAction::Finished; }
+    // 身份读不到或标记被清除时不杀，也不假定已退出而放开环境锁。
+    if expected == 0 || observed == 0 || !managed { return CapturedAction::Wait; }
+    CapturedAction::Kill
+}
+
+#[cfg(unix)]
+fn process_may_exist(pid: sysinfo::Pid) -> bool {
+    !matches!(
+        nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid.as_u32() as i32), None),
+        Err(nix::errno::Errno::ESRCH),
+    )
+}
+
+#[cfg(windows)]
+fn process_may_exist(pid: sysinfo::Pid) -> bool {
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use winapi::um::{
+        processthreadsapi::OpenProcess, synchapi::WaitForSingleObject,
+        winbase::WAIT_OBJECT_0, winnt::{PROCESS_QUERY_LIMITED_INFORMATION, SYNCHRONIZE},
+    };
+    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, 0, pid.as_u32()) };
+    if handle.is_null() {
+        // ERROR_INVALID_PARAMETER 表示 PID 已不存在；权限或其它错误保守等待。
+        return std::io::Error::last_os_error().raw_os_error() != Some(87);
+    }
+    let handle = unsafe { OwnedHandle::from_raw_handle(handle as _) };
+    unsafe { WaitForSingleObject(handle.as_raw_handle() as _, 0) != WAIT_OBJECT_0 }
+}
+
+/// 只处理固定身份；每轮重新读取标记，发出 kill 后仍等到确认退出。
+fn reap_captured_processes(mut captured: Vec<CapturedProcess>, launcher_pid: u32) {
+    let started = std::time::Instant::now();
+    let mut warned = false;
+    while !captured.is_empty() {
+        let pids = captured.iter().map(|process| process.pid).collect::<Vec<_>>();
+        // 每轮新建，避免刷新失败后继续使用上轮缓存的环境标记。
+        let mut system = sysinfo::System::new();
+        system.refresh_processes_specifics(
+            sysinfo::ProcessesToUpdate::Some(&pids), true, cleanup_refresh_kind(),
+        );
+        captured.retain(|target| {
+            let Some(process) = system.process(target.pid) else {
+                return process_may_exist(target.pid);
+            };
+            match captured_action(
+                target.start_time, process.start_time(),
+                process.status() == sysinfo::ProcessStatus::Zombie,
+                backend_env::is_managed_child(process.environ(), launcher_pid),
+            ) {
+                CapturedAction::Finished => false,
+                CapturedAction::Wait => true,
+                CapturedAction::Kill => {
+                    let _ = process.kill();
+                    true
+                }
+            }
+        });
+        if captured.is_empty() { break; }
+        if !warned && started.elapsed() >= Duration::from_secs(5) {
+            warned = true;
+            warn!(remaining = captured.len(), "Keeping the private environment lease until captured backend processes exit");
+        }
+        sleep(Duration::from_millis(100));
+    }
+}
+
+/// 兜底回收固定的旧会话进程，确认退出之前继续持有私有环境租约。
 impl Drop for ManagedBackend {
     fn drop(&mut self) {
+        self.capture_cleanup_processes();
         // child 仍为 Some 说明尚未走过 terminate（terminate 会 take 掉句柄），
         // 直接强杀进程组并调用 wait 回收子进程内核表项，避免僵尸进程残留。
         if let Some(mut child) = self.child.take() {
@@ -568,18 +680,12 @@ impl Drop for ManagedBackend {
                 Err(e) => warn!("Failed to kill gui.py process: {:?}", e),
             }
         }
-        // 双归属标记均匹配时才补杀；在异步后台线程中执行全系统扫描，避免同步阻塞 UI/调用线程。
+        let captured = self.cleanup_processes.take().unwrap_or_default();
+        let environment = self.environment.take();
         let current_pid = std::process::id();
         std::thread::spawn(move || {
-            let sys = sysinfo::System::new_all();
-            for (pid, process) in sys.processes() {
-                if pid.as_u32() != current_pid
-                    && process.name().to_string_lossy().to_lowercase().contains("python")
-                    && backend_env::is_managed_child(process.environ(), current_pid)
-                {
-                    let _ = process.kill();
-                }
-            }
+            let _environment = environment;
+            reap_captured_processes(captured, current_pid);
         });
     }
 }
@@ -721,6 +827,194 @@ fn extract_error_block(log_tail: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn captured_identity_rechecks_start_time_and_preserves_detached_or_unknown_processes() {
+        assert_eq!(captured_action(10, 10, false, true), CapturedAction::Kill);
+        assert_eq!(captured_action(10, 11, false, true), CapturedAction::Finished);
+        assert_eq!(captured_action(10, 10, true, true), CapturedAction::Finished);
+        assert_eq!(captured_action(10, 10, false, false), CapturedAction::Wait);
+        assert_eq!(captured_action(0, 10, false, true), CapturedAction::Wait);
+        assert_eq!(captured_action(10, 0, false, true), CapturedAction::Wait);
+    }
+
+    const LEASE_FIXTURE: &str = "backend::tests::cleanup_lease_fixture";
+    const LEASE_KEY: &str = "cccccccccccccccccccc";
+    const LEASE_ENVIRONMENT: &str = "uv-cccccccccccccccccccc";
+
+    fn lease_fixture_command(role: &str, directory: &Path) -> Command {
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command.args(["--exact", LEASE_FIXTURE, "--nocapture"])
+            .env("AZURPILOT_CLEANUP_FIXTURE_ROLE", role)
+            .env("AZURPILOT_CLEANUP_FIXTURE_DIRECTORY", directory)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::inherit());
+        backend_env::configure(&mut command, std::process::id(), "isolated-cleanup-fixture");
+        command.create_no_window();
+        command
+    }
+
+    #[test]
+    fn cleanup_lease_fixture() {
+        let Ok(role) = std::env::var("AZURPILOT_CLEANUP_FIXTURE_ROLE") else { return; };
+        let directory = PathBuf::from(std::env::var_os("AZURPILOT_CLEANUP_FIXTURE_DIRECTORY").unwrap());
+        #[cfg(unix)]
+        if role == "root" {
+            let mut command = lease_fixture_command("orphan", &directory);
+            // 后代归属原测试启动器，而不是短命根进程。
+            for key in backend_env::LAUNCHER_PID_ENVS {
+                command.env(key, std::env::var(key).unwrap());
+            }
+            let _worker = command.spawn().unwrap();
+            wait_until(|| directory.join("orphan").is_file(), "worker did not initialize");
+            return;
+        }
+        #[cfg(unix)]
+        if role == "orphan" {
+            unsafe {
+                nix::sys::signal::signal(
+                    nix::sys::signal::Signal::SIGTERM,
+                    nix::sys::signal::SigHandler::SigIgn,
+                ).unwrap();
+            }
+        }
+        std::fs::write(directory.join(&role), std::process::id().to_string()).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        while !directory.join(format!("release-{role}")).exists()
+            && std::time::Instant::now() < deadline {
+            sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn wait_until(mut predicate: impl FnMut() -> bool, message: &str) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !predicate() {
+            assert!(std::time::Instant::now() < deadline, "{message}");
+            sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn fixture_identity(directory: &Path, role: &str) -> CapturedProcess {
+        let mut pid = None;
+        wait_until(|| {
+            pid = std::fs::read_to_string(directory.join(role)).ok().and_then(|text| text.parse::<u32>().ok());
+            pid.is_some()
+        }, "fixture did not publish its PID");
+        let pid = sysinfo::Pid::from_u32(pid.unwrap());
+        let mut system = sysinfo::System::new();
+        system.refresh_processes_specifics(
+            sysinfo::ProcessesToUpdate::Some(&[pid]), true, cleanup_refresh_kind(),
+        );
+        let process = system.process(pid).expect("fixture process exists");
+        assert_ne!(process.start_time(), 0);
+        assert!(process.environ().iter().any(|value| {
+            value == &std::ffi::OsString::from(format!("AZURPILOT_CLEANUP_FIXTURE_ROLE={role}"))
+        }));
+        CapturedProcess { pid, start_time: process.start_time() }
+    }
+
+    #[cfg(unix)]
+    fn fixture_alive(target: CapturedProcess) -> bool {
+        let mut system = sysinfo::System::new();
+        system.refresh_processes_specifics(
+            sysinfo::ProcessesToUpdate::Some(&[target.pid]), true, cleanup_refresh_kind(),
+        );
+        system.process(target.pid).is_some_and(|process| {
+            process.start_time() == target.start_time
+                && process.status() != sysinfo::ProcessStatus::Zombie
+        })
+    }
+
+    struct FixtureChild(std::process::Child);
+    impl Drop for FixtureChild {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    // 后代 fixture 不是当前测试的直接 Child，用固定身份和专属环境标记兜底回收。
+    #[cfg(unix)]
+    struct FixtureDescendant(CapturedProcess);
+    #[cfg(unix)]
+    impl Drop for FixtureDescendant {
+        fn drop(&mut self) {
+            let mut system = sysinfo::System::new();
+            system.refresh_processes_specifics(
+                sysinfo::ProcessesToUpdate::Some(&[self.0.pid]), true, cleanup_refresh_kind(),
+            );
+            if let Some(process) = system.process(self.0.pid) {
+                if process.start_time() == self.0.start_time
+                    && process.environ().iter().any(|value| {
+                        value == &std::ffi::OsString::from("AZURPILOT_CLEANUP_FIXTURE_ROLE=orphan")
+                    }) {
+                    let _ = process.kill();
+                }
+            }
+        }
+    }
+
+    fn environment_fixture(directory: &Path) -> crate::environment_cleanup::EnvironmentUse {
+        let preparation = crate::environment_cleanup::Preparation::acquire(&directory.join("data"), LEASE_KEY).unwrap();
+        let usage = preparation.use_environment(LEASE_ENVIRONMENT).unwrap();
+        std::fs::create_dir_all(directory.join("data/environments").join(LEASE_KEY).join(LEASE_ENVIRONMENT)).unwrap();
+        usage
+    }
+
+    fn environment_available(directory: &Path) -> bool {
+        crate::environment_cleanup::Preparation::acquire(&directory.join("data"), LEASE_KEY)
+            .and_then(|preparation| preparation.use_environment(LEASE_ENVIRONMENT)).is_ok()
+    }
+
+    #[test]
+    fn delayed_cleanup_keeps_lease_for_detached_process_and_never_adopts_new_session() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut owned = FixtureChild(lease_fixture_command("owned", directory.path()).spawn().unwrap());
+        let owned_id = fixture_identity(directory.path(), "owned");
+        let mut detached_command = lease_fixture_command("detached", directory.path());
+        detached_command.env_remove("ALAS_LAUNCHER_PID");
+        let mut detached = FixtureChild(detached_command.spawn().unwrap());
+        let detached_id = fixture_identity(directory.path(), "detached");
+        let usage = environment_fixture(directory.path());
+        // 显式给出本测试身份；fixture 不是 Python，不会扫描或回收其它测试进程。
+        let backend = ManagedBackend {
+            child: None, environment: Some(usage),
+            cleanup_processes: Some(vec![owned_id, detached_id]),
+        };
+        let mut late = FixtureChild(lease_fixture_command("late", directory.path()).spawn().unwrap());
+        fixture_identity(directory.path(), "late");
+        drop(backend);
+        wait_until(|| owned.0.try_wait().unwrap().is_some(), "captured owned fixture survived cleanup");
+        assert!(detached.0.try_wait().unwrap().is_none(), "detached process must not be killed");
+        assert!(late.0.try_wait().unwrap().is_none(), "late session must not be adopted by old cleanup");
+        assert!(!environment_available(directory.path()), "a live detached process still pins the environment");
+        std::fs::write(directory.path().join("release-detached"), "exit").unwrap();
+        wait_until(|| detached.0.try_wait().unwrap().is_some(), "detached fixture did not exit");
+        wait_until(|| environment_available(directory.path()), "environment lease was not released after exit");
+        assert!(late.0.try_wait().unwrap().is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_root_exit_retains_worker_lease_until_captured_worker_is_reaped() {
+        let directory = tempfile::tempdir().unwrap();
+        let child = lease_fixture_command("root", directory.path()).group().spawn().unwrap();
+        let worker_id = fixture_identity(directory.path(), "orphan");
+        let _worker_guard = FixtureDescendant(worker_id);
+        let usage = environment_fixture(directory.path());
+        let mut backend = ManagedBackend {
+            child: Some(child), environment: Some(usage), cleanup_processes: Some(vec![worker_id]),
+        };
+        wait_until(|| backend.try_wait().unwrap().is_some(), "root fixture did not exit first");
+        assert!(fixture_alive(worker_id));
+        backend.terminate().unwrap();
+        assert!(fixture_alive(worker_id), "fixture ignores SIGTERM and outlives its root");
+        assert!(!environment_available(directory.path()));
+        drop(backend);
+        wait_until(|| !fixture_alive(worker_id), "captured worker survived cleanup");
+        wait_until(|| environment_available(directory.path()), "worker exit did not release the lease");
+    }
 
     /// 启动超时阈值应为 5 分钟，覆盖依赖同步等慢启动场景。
     #[test]

@@ -20,6 +20,8 @@ mod build_command;
 mod control_api;
 mod format_util;
 mod fs_util;
+/// 后端确认可用后安全回收旧私有环境。
+mod environment_cleanup;
 /// Rust 自身的 HTTP/3 优先联网与安全回退。
 mod http_client;
 /// 多语言（i18n）初始化与本地化支持。

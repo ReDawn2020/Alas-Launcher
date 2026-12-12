@@ -447,6 +447,8 @@ components:
   bootstrap_failed: "%{file} のダウンロードに失敗：%{error}"
 
 uv_runtime:
+  environment_in_use: "この Python 環境は別のランチャーで使用中か、現在ロックできません。関連サービスを停止してから再試行してください。既存の環境は保持されています"
+  unsafe_environment_path: "専用環境のパスにディレクトリリンクが含まれているか、通常のディレクトリではありません。既存のファイルを保護するため処理を停止しました"
   unsupported_arch: "このシステムのアーキテクチャでは、uv の自動セットアップにまだ対応していません"
   archive_invalid: "uv パッケージ内の実行ファイルが無効または不完全です"
   download_failed: "検証済みの uv ブートストラップツールを取得できません。ダウンロード元またはプロキシを確認してから再試行してください"

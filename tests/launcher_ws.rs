@@ -45,7 +45,7 @@ fn listener() -> TcpListener {
     TcpListener::bind("127.0.0.1:0").unwrap()
 }
 
-fn accept(listener: &TcpListener) -> WebSocket<TcpStream> {
+fn accept_pending_hello(listener: &TcpListener) -> WebSocket<TcpStream> {
     let (stream, _) = listener.accept().unwrap();
     stream
         .set_read_timeout(Some(Duration::from_secs(5)))
@@ -63,6 +63,11 @@ fn accept(listener: &TcpListener) -> WebSocket<TcpStream> {
         hello["params"]["launcherVersion"],
         env!("CARGO_PKG_VERSION")
     );
+    socket
+}
+
+fn accept(listener: &TcpListener) -> WebSocket<TcpStream> {
+    let mut socket = accept_pending_hello(listener);
     write(
         &mut socket,
         json!({"type":"response","id":"hello","ok":true,
@@ -96,6 +101,178 @@ fn response(socket: &mut WebSocket<TcpStream>, id: &str, login: &mut bool) -> Va
             return message;
         }
     }
+}
+
+struct ReadinessFixture {
+    channel: Arc<launcher_control::LauncherChannel>,
+    worker: Option<thread::JoinHandle<()>>,
+}
+
+impl ReadinessFixture {
+    fn start(port: u16) -> Self {
+        let (channel, worker) = start_launcher_channel(
+            port,
+            "fixture-secret".into(),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(Handler::default()),
+        );
+        Self {
+            channel,
+            worker: Some(worker),
+        }
+    }
+}
+
+impl Drop for ReadinessFixture {
+    fn drop(&mut self) {
+        self.channel.close();
+        if let Some(worker) = self.worker.take() {
+            let result = worker.join();
+            if !thread::panicking() {
+                result.unwrap();
+            }
+        }
+    }
+}
+
+fn wait_for_ready(channel: &launcher_control::LauncherChannel, expected: bool) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while channel.is_ready() != expected {
+        assert!(
+            Instant::now() < deadline,
+            "channel readiness did not become {expected}"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn assert_peer_closed(socket: &mut WebSocket<TcpStream>) {
+    match socket.read() {
+        Ok(Message::Close(_))
+        | Err(tungstenite::Error::ConnectionClosed | tungstenite::Error::AlreadyClosed)
+        | Err(tungstenite::Error::Protocol(
+            tungstenite::error::ProtocolError::ResetWithoutClosingHandshake,
+        )) => {}
+        Err(tungstenite::Error::Io(error))
+            if !matches!(
+                error.kind(),
+                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+            ) => {}
+        other => panic!("expected the client to close its connection, got {other:?}"),
+    }
+}
+
+#[test]
+fn readiness_requires_a_successful_hello_and_close_clears_it_immediately() {
+    let listener = listener();
+    let fixture = ReadinessFixture::start(listener.local_addr().unwrap().port());
+    assert!(!fixture.channel.is_ready());
+    let mut socket = accept_pending_hello(&listener);
+    assert!(
+        !fixture.channel.is_ready(),
+        "the WebSocket upgrade alone is insufficient"
+    );
+    write(
+        &mut socket,
+        json!({"type":"response","id":"unrelated","ok":true,"result":{"protocolVersion":2}}),
+    );
+    // Pong proves the preceding response has been processed without accepting it as hello.
+    socket.send(Message::Ping(vec![1, 2, 3].into())).unwrap();
+    assert_eq!(socket.read().unwrap(), Message::Pong(vec![1, 2, 3].into()));
+    assert!(!fixture.channel.is_ready());
+    write(
+        &mut socket,
+        json!({"type":"response","id":"hello","ok":true,"result":{"protocolVersion":2}}),
+    );
+    wait_for_ready(&fixture.channel, true);
+    fixture.channel.close();
+    assert!(
+        !fixture.channel.is_ready(),
+        "close must not wait for the worker to finish"
+    );
+}
+
+#[test]
+fn rejected_or_malformed_hellos_never_make_the_channel_ready() {
+    for (name, reply) in [
+        ("rejected", json!({"type":"response","id":"hello","ok":false,
+            "error":{"code":"REJECTED","message":"fixture rejection"}})),
+        ("contradictory error", json!({"type":"response","id":"hello","ok":true,
+            "result":{"protocolVersion":2},"error":{"code":"REJECTED","message":"not successful"}})),
+        ("wrong version", json!({"type":"response","id":"hello","ok":true,"result":{"protocolVersion":1}})),
+        ("string version", json!({"type":"response","id":"hello","ok":true,"result":{"protocolVersion":"2"}})),
+        ("missing result", json!({"type":"response","id":"hello","ok":true})),
+        ("malformed envelope", json!({"type":"response","id":"hello","ok":"true","result":{"protocolVersion":2}})),
+        ("unknown field", json!({"type":"response","id":"hello","ok":true,"result":{"protocolVersion":2},"extra":true})),
+    ] {
+        let listener = listener();
+        let fixture = ReadinessFixture::start(listener.local_addr().unwrap().port());
+        let mut socket = accept_pending_hello(&listener);
+        assert!(!fixture.channel.is_ready(), "{name}");
+        write(&mut socket, reply);
+        // The disconnect is the acknowledgement that the invalid hello has been rejected.
+        assert_peer_closed(&mut socket);
+        assert!(
+            !fixture.channel.is_ready(),
+            "{name} must not authenticate the connection"
+        );
+    }
+}
+
+#[test]
+fn a_rejected_websocket_upgrade_never_makes_the_channel_ready() {
+    let listener = listener();
+    let fixture = ReadinessFixture::start(listener.local_addr().unwrap().port());
+    assert!(!fixture.channel.is_ready());
+    let (stream, _) = listener.accept().unwrap();
+    stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let rejected = tungstenite::accept_hdr(stream, |request: &Request, _response: Response| {
+        assert_eq!(request.headers()["authorization"], "Bearer fixture-secret");
+        Err(tungstenite::http::Response::builder()
+            .status(403)
+            .body(Some("fixture handshake rejection".to_owned()))
+            .unwrap())
+    });
+    assert!(rejected.is_err());
+    assert!(!fixture.channel.is_ready());
+}
+
+#[test]
+fn disconnect_clears_readiness_and_reconnect_requires_its_own_hello() {
+    let listener = listener();
+    let fixture = ReadinessFixture::start(listener.local_addr().unwrap().port());
+    let mut socket = accept(&listener);
+    wait_for_ready(&fixture.channel, true);
+    socket.close(None).unwrap();
+    assert_peer_closed(&mut socket);
+    wait_for_ready(&fixture.channel, false);
+
+    let mut socket = accept_pending_hello(&listener);
+    assert!(
+        !fixture.channel.is_ready(),
+        "a previous connection's hello must not be reused"
+    );
+    write(
+        &mut socket,
+        json!({"type":"response","id":"hello","ok":true,"result":{"protocolVersion":2}}),
+    );
+    wait_for_ready(&fixture.channel, true);
+    drop(socket); // Abrupt TCP disconnect, without a WebSocket close frame.
+    wait_for_ready(&fixture.channel, false);
+}
+
+#[test]
+fn protocol_failure_clears_previously_established_readiness() {
+    let listener = listener();
+    let fixture = ReadinessFixture::start(listener.local_addr().unwrap().port());
+    let mut socket = accept(&listener);
+    wait_for_ready(&fixture.channel, true);
+    write(
+        &mut socket,
+        json!({"type":"event","id":"invalid-event","topic":"unknown","data":{}}),
+    );
+    assert_peer_closed(&mut socket);
+    wait_for_ready(&fixture.channel, false);
 }
 
 #[test]
