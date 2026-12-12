@@ -23,7 +23,7 @@ use crate::{
 
 // 更新版本时同时核对官方 release 的 SHASUMS256.txt，并同步六个平台的摘要。
 const VERSION: &str = "24.22.2";
-const MIN_VERSION: (u32, u32, u32) = (22, 12, 0);
+const MIN_VERSION: (u32, u32, u32) = (24, 0, 0);
 const MAX_DOWNLOAD: u64 = 200 * 1024 * 1024;
 const EXTRACT_SCRIPT: &str = include_str!("../tools/extract_nodejs.py");
 
@@ -96,14 +96,24 @@ fn bin_directory(runtime: &Path) -> PathBuf {
     }
 }
 
-fn parse_version(text: &str) -> Option<(u32, u32, u32)> {
-    let mut parts = text.trim().strip_prefix('v')?.split('.');
-    let result = (
-        parts.next()?.parse().ok()?,
-        parts.next()?.parse().ok()?,
-        parts.next()?.parse().ok()?,
-    );
+fn parse_numeric_version(text: &str) -> Option<(u32, u32, u32)> {
+    let mut parts = text.split('.');
+    let mut next = || {
+        let part = parts.next()?;
+        if part.is_empty()
+            || !part.bytes().all(|byte| byte.is_ascii_digit())
+            || (part.len() > 1 && part.starts_with('0'))
+        {
+            return None;
+        }
+        part.parse::<u32>().ok()
+    };
+    let result = (next()?, next()?, next()?);
     parts.next().is_none().then_some(result)
+}
+
+fn parse_version(text: &str) -> Option<(u32, u32, u32)> {
+    parse_numeric_version(text.trim().strip_prefix('v')?)
 }
 
 /// 限时且可取消地执行探测命令，避免损坏的本地 node 挂住启动任务。
@@ -146,11 +156,64 @@ fn node_version(node: &Path, cancel: &AtomicBool) -> Result<Option<(u32, u32, u3
     }
 }
 
+fn npm_cli(bin: &Path) -> Option<PathBuf> {
+    let npm = bin.join(if cfg!(windows) { "npm.cmd" } else { "npm" });
+    let resolved = fs::canonicalize(npm).ok();
+    resolved.filter(|path| path.extension().is_some_and(|extension| extension == "js"))
+        .into_iter()
+        .chain([
+            bin.join("node_modules/npm/bin/npm-cli.js"),
+            bin.join("../lib/node_modules/npm/bin/npm-cli.js"),
+        ])
+        .find(|path| path.is_file())
+}
+
+/// 避免依赖 .cmd 的 shell 启动；始终由同一套已选 Node 执行 npm。
+pub(crate) fn npm_command(bin: &Path) -> Result<Command> {
+    let cli = npm_cli(bin).context(t!("errors.nodejs_runtime_invalid").to_string())?;
+    let mut command = Command::new(bin.join(if cfg!(windows) { "node.exe" } else { "node" }));
+    command.arg(cli);
+    configure_command(&mut command, bin)?;
+    Ok(command)
+}
+
+/// 仅记录已选运行时的实际数字版本和目录，不输出探测原文或命令环境。
+pub(crate) fn log_versions(bin: &Path, cancel: &AtomicBool) -> Result<()> {
+    ensure_not_cancelled(cancel)?;
+    let node = bin.join(if cfg!(windows) { "node.exe" } else { "node" });
+    let node_version = node_version(&node, cancel)?
+        .context(t!("errors.nodejs_runtime_invalid").to_string())?;
+    let mut command = npm_command(bin)?;
+    command.arg("--version");
+    let npm_version = crate::setup::capture(&mut command, cancel, Duration::from_secs(5))?
+        .filter(|output| output.len() <= 128)
+        .and_then(|output| {
+            std::str::from_utf8(&output)
+                .ok()
+                .and_then(|text| parse_numeric_version(text.trim()))
+        })
+        .context(t!("errors.nodejs_runtime_invalid").to_string())?;
+    ensure_not_cancelled(cancel)?;
+    info!(
+        "Selected Node.js {}.{}.{} and npm {}.{}.{} from {}",
+        node_version.0,
+        node_version.1,
+        node_version.2,
+        npm_version.0,
+        npm_version.1,
+        npm_version.2,
+        bin.display()
+    );
+    Ok(())
+}
+
 fn usable(bin: &Path, cancel: &AtomicBool) -> Result<bool> {
     let node = bin.join(if cfg!(windows) { "node.exe" } else { "node" });
+    // 后端 helper 仍通过 PATH 查找 npm，因此即使可直接执行 CLI，也必须保留 shim。
     let npm = bin.join(if cfg!(windows) { "npm.cmd" } else { "npm" });
     Ok(node.is_file()
         && npm.is_file()
+        && npm_cli(bin).is_some()
         && node_version(&node, cancel)?.is_some_and(|version| version >= MIN_VERSION))
 }
 
@@ -438,21 +501,157 @@ mod tests {
             }
         }
         assert!(distribution("linux", "unknown").is_err());
-        // Vite's minimum: reject old 22.x and 20.x, allow 22.12+ and 24.x.
+    }
+
+    #[test]
+    fn supported_node_versions_require_stable_node_24_or_newer() {
         for (text, supported) in [
-            ("v22.11.0", false),
-            ("v22.12.0", true),
             ("v20.18.0", false),
+            ("v22.11.0", false),
+            ("v22.12.0", false),
+            ("v23.0.0", false),
+            ("v23.99.99", false),
+            ("v24.0.0", true),
             ("v24.22.2\r\n", true),
+            ("v25.0.0", true),
         ] {
             assert_eq!(
                 parse_version(text).is_some_and(|version| version >= MIN_VERSION),
-                supported
+                supported,
+                "{text:?}"
             );
         }
-        for text in ["node v24.22.2", "v24.22.2-extra", "v24.22", "v24.22.2.0"] {
-            assert!(parse_version(text).is_none());
+        for text in [
+            "",
+            "24.22.2",
+            "node v24.22.2",
+            "v24.22.2-extra",
+            "v24.22.2+build",
+            "v24.22",
+            "v24.22.2.0",
+            "v24..2",
+            "v24.22.",
+            "v24.22.-2",
+            "v+24.22.2",
+            "v24.+22.2",
+            "v24.22.+2",
+            "v024.22.2",
+            "v24.022.2",
+            "v24.22.02",
+            "v4294967296.0.0",
+            "v24.4294967296.0",
+            "v24.0.4294967296",
+            "v２４.22.2",
+            "v24.22.2\nadditional output",
+        ] {
+            assert!(parse_version(text).is_none(), "{text:?}");
         }
+    }
+
+    #[test]
+    fn npm_versions_only_accept_three_numeric_components() {
+        assert_eq!(parse_numeric_version("11.9.0"), Some((11, 9, 0)));
+        for text in [
+            "v11.9.0",
+            "npm 11.9.0",
+            "11.9.0\nadditional output",
+            "11.9.0 unexpected output",
+            "11.9.0-beta.1",
+            "+11.9.0",
+            "11.9",
+        ] {
+            assert!(parse_numeric_version(text).is_none(), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn npm_command_uses_selected_node_and_spaced_cli_without_changing_environment_or_files() {
+        let root = tempfile::Builder::new()
+            .prefix("npm command test ")
+            .tempdir()
+            .unwrap();
+        let bin = root.path().join("Node runtime with spaces");
+        let node = bin.join(if cfg!(windows) { "node.exe" } else { "node" });
+        let npm = bin.join(if cfg!(windows) { "npm.cmd" } else { "npm" });
+        let cli = bin.join("node_modules/npm/bin/npm-cli.js");
+        fs::create_dir_all(cli.parent().unwrap()).unwrap();
+        let fixtures = [
+            (&node, "selected Node runtime"),
+            (&npm, "existing npm shim"),
+            (&cli, "existing npm CLI"),
+        ];
+        for (path, contents) in fixtures {
+            fs::write(path, contents).unwrap();
+        }
+        let original = env::var_os("PATH");
+        let command = npm_command(&bin).unwrap();
+        assert_eq!(command.get_program(), node.as_os_str());
+        assert_eq!(command.get_args().collect::<Vec<_>>(), vec![cli.as_os_str()]);
+        let path = command
+            .get_envs()
+            .find(|(key, _)| {
+                key.to_str()
+                    .is_some_and(|key| key.eq_ignore_ascii_case("PATH"))
+            })
+            .unwrap()
+            .1
+            .unwrap();
+        let mut expected = vec![bin.clone()];
+        if let Some(original) = &original {
+            expected.extend(env::split_paths(original).filter(|path| path != &bin));
+        }
+        assert_eq!(env::split_paths(path).collect::<Vec<_>>(), expected);
+        assert_eq!(env::var_os("PATH"), original);
+        for (path, contents) in fixtures {
+            assert_eq!(fs::read_to_string(path).unwrap(), contents);
+        }
+    }
+
+    #[test]
+    fn missing_npm_cli_does_not_change_existing_runtime_files() {
+        let root = tempfile::tempdir().unwrap();
+        let node = root.path().join(if cfg!(windows) { "node.exe" } else { "node" });
+        let npm = root.path().join(if cfg!(windows) { "npm.cmd" } else { "npm" });
+        fs::write(&node, "keep node").unwrap();
+        fs::write(&npm, "keep shim").unwrap();
+        assert!(npm_command(root.path()).is_err());
+        assert_eq!(fs::read_to_string(&node).unwrap(), "keep node");
+        assert_eq!(fs::read_to_string(&npm).unwrap(), "keep shim");
+        assert!(!root.path().join("node_modules").exists());
+    }
+
+    #[test]
+    fn npm_cli_finds_the_unix_parent_lib_layout() {
+        let root = tempfile::tempdir().unwrap();
+        let bin = root.path().join("runtime with spaces/bin");
+        let cli = bin.join("../lib/node_modules/npm/bin/npm-cli.js");
+        fs::create_dir_all(&bin).unwrap();
+        fs::create_dir_all(cli.parent().unwrap()).unwrap();
+        fs::write(&cli, "parent lib npm CLI").unwrap();
+        assert_eq!(npm_cli(&bin), Some(cli.clone()));
+        let command = npm_command(&bin).unwrap();
+        assert_eq!(command.get_args().collect::<Vec<_>>(), vec![cli.as_os_str()]);
+        assert_eq!(fs::read_to_string(cli).unwrap(), "parent lib npm CLI");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn npm_cli_resolves_unix_symlinks_outside_the_standard_layout() {
+        use std::os::unix::fs::symlink;
+        let root = tempfile::tempdir().unwrap();
+        let bin = root.path().join("bin with spaces");
+        let cli = root.path().join("npm with spaces/bin/npm-cli.js");
+        fs::create_dir_all(&bin).unwrap();
+        fs::create_dir_all(cli.parent().unwrap()).unwrap();
+        fs::write(&cli, "linked npm CLI").unwrap();
+        symlink("../npm with spaces/bin/npm-cli.js", bin.join("npm")).unwrap();
+        let resolved = fs::canonicalize(&cli).unwrap();
+        assert_eq!(npm_cli(&bin), Some(resolved.clone()));
+        let command = npm_command(&bin).unwrap();
+        assert_eq!(command.get_program(), bin.join("node").as_os_str());
+        assert_eq!(command.get_args().collect::<Vec<_>>(), vec![resolved.as_os_str()]);
+        assert!(fs::symlink_metadata(bin.join("npm")).unwrap().file_type().is_symlink());
+        assert_eq!(fs::read_to_string(cli).unwrap(), "linked npm CLI");
     }
 
     #[test]

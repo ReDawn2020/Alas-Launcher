@@ -72,6 +72,8 @@ setup:
   action_elapsed: "%{action}、約 %{secs} 秒経過しました。"
   download_python_title: "Python をダウンロード"
   creating_venv_title: "仮想環境を作成中"
+  installing_frontend_dependencies: "フロントエンドの依存関係をインストール中"
+  installing_frontend_dependencies_detail: "ロックファイルに従い、開発用を含むフロントエンドのビルド依存関係をインストールしています。"
   building_frontend: "フロントエンドを構築中"
   building_frontend_detail: "Web UI の静的リソースを構築しています（初回は Node.js が必要）。"
   frontend_failed: "フロントエンドの構築に失敗"
@@ -182,6 +184,9 @@ autostart:
   set_failed: "自動起動の設定に失敗しました：%{error}"
 
 errors:
+  frontend_dependencies_failed: "フロントエンドの依存関係のインストール（npm ci）に失敗しました。ランチャーログを確認してください。ソースは保持されています。"
+  frontend_build_failed: "フロントエンドのビルド（Python helper）に失敗しました。ランチャーログを確認してください。ソースは保持されています。"
+  frontend_output_missing: "フロントエンドのビルドで frontend/dist/index.html が生成されず、成功は記録されていません。ランチャーログを確認してください。ソースは保持されています。"
   open_mirror_chyan_failed: "MirrorChyan の公式サイトを開けませんでした（%{error}）"
   uv_not_found: "ランチャーに内蔵 uv がなく、システム PATH からも uv が見つかりません"
   write_uv_failed: "内蔵 uv の %{path} への書き込みに失敗しました"

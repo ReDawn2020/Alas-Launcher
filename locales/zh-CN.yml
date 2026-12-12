@@ -72,6 +72,8 @@ setup:
   action_elapsed: "%{action}，已运行约 %{secs} 秒。"
   download_python_title: "下载 Python"
   creating_venv_title: "创建虚拟环境"
+  installing_frontend_dependencies: "安装前端依赖"
+  installing_frontend_dependencies_detail: "正在按锁文件安装前端构建所需依赖（含开发依赖）。"
   building_frontend: "构建前端界面"
   building_frontend_detail: "正在构建 Web 界面所需的静态资源（首次需要 Node.js）。"
   frontend_failed: "构建前端失败"
@@ -182,6 +184,9 @@ autostart:
   set_failed: "设置开机自启动失败：%{error}"
 
 errors:
+  frontend_dependencies_failed: "前端依赖安装（npm ci）失败。请查看启动器日志；源码已保留。"
+  frontend_build_failed: "前端构建（Python helper）失败。请查看启动器日志；源码已保留。"
+  frontend_output_missing: "前端构建未生成 frontend/dist/index.html，未记录成功。请查看启动器日志；源码已保留。"
   open_mirror_chyan_failed: "无法打开 Mirror 酱官网（%{error}）"
   uv_not_found: "启动器未内置 uv，且系统 PATH 中找不到 uv"
   write_uv_failed: "写入内置 uv 到 %{path} 失败"

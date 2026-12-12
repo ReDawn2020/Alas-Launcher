@@ -69,7 +69,13 @@ requirements 模式使用私有目录内临时生成的 `requirements-compatible
 
 ### 前端构建
 
-每次启动先检查仓库：若本次把仓库跟踪的代码对齐到了**新的提交**（`Updated`），启动器会**删除本地 `frontend/dist` 与构建指纹**，再用私有目录内的 Node.js 24 便携包通过仓库自带的 `prepare_frontend(rebuild=True)` 完整重建一次，避免旧 chunk 被复用。没有更新时按指纹复用：指纹未变且已有 `frontend/dist/index.html` 就直接跳过。依赖文件（`package-lock.json` 等）或 `frontend/src` 变化同样会改变指纹并触发重建。构建不覆盖源码。
+每次启动先检查仓库：若本次把仓库跟踪的代码对齐到了**新的提交**（`Updated`），启动器会**删除本地 `frontend/dist` 与构建指纹**，再完整重建，避免旧 chunk 被复用。没有更新时，只有完整构建指纹匹配且 `frontend/dist/index.html` 存在才直接复用，不重新安装依赖或运行构建。依赖文件（`package-lock.json` 等）或 `frontend/src` 变化同样会改变指纹并触发重建。
+
+重建分为两个阶段：先在仓库的 `frontend/` 目录执行 `npm ci --include=dev --include=optional --no-audit --no-fund`，按已有锁文件重新安装包含开发依赖的构建环境；成功后再调用原有 Python helper `prepare_frontend(rebuild=True)`。这解决了旧 `node_modules` 缺少 `pinyin-pro`、而该依赖已经存在于锁文件中的情况，无须修改 Alas 的源码、依赖声明或锁文件。构建要求 Node.js 24 或更新版本：达标工具可以复用，不足时使用启动器私有目录内的 Node.js 24 便携包，不修改系统 Node.js。
+
+重建前先使旧成功记录失效；只有依赖安装与构建均成功退出、且确认 `frontend/dist/index.html` 存在后，才原子写入新的成功记录。入口未生成时明确报错并保持记录无效，不能仅凭 helper 返回成功就复用产物。
+
+两个阶段均使用可取消的 `TaskChild`，每阶段超时 30 分钟；标准输出与标准错误分别采集，各保留最多 32 KiB 的日志尾部并脱敏。错误提示区分 `npm ci` 依赖安装、Python helper 构建或入口输出缺失，提示查看启动器日志；失败或取消时保留源码和诊断日志。
 
 ## 本地代理
 

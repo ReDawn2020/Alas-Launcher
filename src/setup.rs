@@ -120,19 +120,22 @@ fn candidates(root: &Path) -> Vec<PathBuf> {
     paths
 }
 pub fn isolate_python_child_environment(command: &mut Command) {
+    let root = azurpilot_repo_dir();
+    isolate_python_child_environment_for(command, &root, &venv_python(), &private_root_for(&root));
+}
+
+fn isolate_python_child_environment_for(command: &mut Command, root: &Path, python: &Path, private: &Path) {
     for key in ["PYTHONHOME", "PYTHONPATH", "VIRTUAL_ENV", "CONDA_PREFIX", "CONDA_DEFAULT_ENV"] { command.env_remove(key); }
     command.env("PYTHONNOUSERSITE", "1").env("PYTHONDONTWRITEBYTECODE", "1").env("PYTHONUTF8", "1");
-    command.current_dir(azurpilot_repo_dir());
-    let python = venv_python();
-    let root = azurpilot_repo_dir();
-    if crate::uv_runtime::is_project(&root) {
-        crate::uv_runtime::configure_python_child(command, &private_root_for(&root), &fingerprint(&root));
+    command.current_dir(root);
+    if crate::uv_runtime::is_project(root) {
+        crate::uv_runtime::configure_python_child(command, private, &fingerprint(root));
     }
     let mut paths = Vec::new();
     if let Some(parent) = python.parent() {
         paths.extend([parent.to_owned(), parent.join("Scripts"), parent.join("Library/bin")]);
     }
-    for id in ["git", "adb"] { if let Some(tool) = components::available_tool(&azurpilot_repo_dir(), id) { if let Some(parent) = tool.parent() { paths.push(parent.to_owned()); } } }
+    for id in ["git", "adb"] { if let Some(tool) = components::available_tool(root, id) { if let Some(parent) = tool.parent() { paths.push(parent.to_owned()); } } }
     if let Some(path) = env::var_os("PATH") { paths.extend(env::split_paths(&path)); }
     if let Ok(path) = env::join_paths(paths) { command.env("PATH", path); }
 }
@@ -315,42 +318,127 @@ fn reuse_frontend_build(force: bool, index: &Path, record: &Path, fingerprint: &
     !force && index.is_file() && fs::read_to_string(record).is_ok_and(|old| old == fingerprint)
 }
 
-fn build_frontend(python: &Path, sources: &Preferences, cancel: Arc<AtomicBool>, progress: &mut impl FnMut(SplashUpdate), force: bool) -> Result<()> {
-    let root = azurpilot_repo_dir();
-    let dist = root.join("frontend/dist");
-    let record = private_root().join("frontend-fingerprint.txt");
-    if force {
-        // 仓库更新到新提交后从零重建：删除本地构建产物与指纹，避免旧 chunk 复用。
-        crate::fs_util::remove_dir_all_with_retry(&dist, &cancel)?;
-        if let Err(error) = fs::remove_file(&record) {
-            if error.kind() != std::io::ErrorKind::NotFound { return Err(error.into()); }
-        }
-        info!("Removed the local frontend build after repository update");
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FrontendStage { Dependencies, Build }
+
+/// 一次完整的重建事务。失败留下的部分产物不能沿用上一次的成功标记。
+fn frontend_build_steps(
+    dist: &Path, record: &Path, fingerprint: &str, force: bool, cancel: &AtomicBool,
+    mut run: impl FnMut(FrontendStage) -> Result<()>,
+) -> Result<()> {
+    ensure_not_cancelled(cancel)?;
+    let index = dist.join("index.html");
+    if reuse_frontend_build(force, &index, record, fingerprint) {
+        info!(directory = %dist.display(), "Reusing the completed frontend build");
+        return Ok(());
     }
-    // 依赖/源码更新会改变指纹；已有匹配构建直接复用。
+    // 在任何安装/编译前失效，包括旧指纹仍匹配但 index 缺失的普通重建。
+    match fs::remove_file(record) {
+        Ok(()) => {},
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {},
+        Err(error) => return Err(error.into()),
+    }
+    if force {
+        crate::fs_util::remove_dir_all_with_retry(dist, cancel)?;
+        info!(directory = %dist.display(), "Removed the generated frontend build after repository update");
+    }
+    run(FrontendStage::Dependencies)?;
+    ensure_not_cancelled(cancel)?;
+    run(FrontendStage::Build)?;
+    ensure_not_cancelled(cancel)?;
+    if !index.is_file() { bail!(rust_i18n::t!("errors.frontend_output_missing").to_string()); }
+    let directory = crate::fs_util::ensure_parent_dir(record)?;
+    let mut temporary = tempfile::NamedTempFile::new_in(directory)?;
+    use std::io::Write;
+    temporary.write_all(fingerprint.as_bytes())?;
+    temporary.as_file().sync_all()?;
+    temporary.persist(record).map_err(|error| error.error)?;
+    info!(directory = %dist.display(), "Recorded a completed frontend build");
+    Ok(())
+}
+
+fn frontend_fingerprint(root: &Path) -> Result<String> {
     let mut digest = Sha256::new();
-    digest.update(fingerprint(&root).as_bytes());
-    for path in ["frontend/package-lock.json", "frontend/package.json", "gui.py"] { if let Ok(bytes) = fs::read(root.join(path)) { digest.update(bytes); } }
+    // 旧版本会在构建不完整时保留成功标记，升级后先完成一次锁文件同步。
+    digest.update(b"launcher-frontend-locked-ci-v1\0");
+    digest.update(fingerprint(root).as_bytes());
+    for path in ["frontend/package-lock.json", "frontend/package.json", "frontend/index.html", "gui.py", "module/webui/frontend.py"] {
+        if let Ok(bytes) = fs::read(root.join(path)) { digest.update(path.as_bytes()); digest.update(bytes); }
+    }
     fn source_hash(path: &Path, digest: &mut Sha256) -> Result<()> {
         if !path.is_dir() { return Ok(()); }
         let mut entries = fs::read_dir(path)?.collect::<std::io::Result<Vec<_>>>()?;
         entries.sort_by_key(|entry| entry.file_name());
-        for entry in entries { let path = entry.path(); if entry.file_type()?.is_dir() { source_hash(&path,digest)?; } else if entry.file_type()?.is_file() { digest.update(entry.file_name().to_string_lossy().as_bytes()); digest.update(fs::read(path)?); } }
+        for entry in entries {
+            let kind = entry.file_type()?;
+            if !kind.is_dir() && !kind.is_file() { continue; }
+            digest.update(entry.file_name().to_string_lossy().as_bytes());
+            digest.update([0]);
+            if kind.is_dir() { source_hash(&entry.path(), digest)?; } else { digest.update(fs::read(entry.path())?); }
+            digest.update([0]);
+        }
         Ok(())
     }
-    source_hash(&root.join("frontend/src"), &mut digest)?;
-    let fingerprint = format!("{:x}", digest.finalize());
-    if reuse_frontend_build(force, &dist.join("index.html"), &record, &fingerprint) { return Ok(()); }
-    progress(SplashUpdate::loading(rust_i18n::t!("setup.building_frontend"), rust_i18n::t!("setup.building_frontend_detail"), 82));
-    // Node 的安装目录同样放在启动器私有目录。
-    let node = crate::nodejs::ensure(&components::tools_dir(), python, cancel.clone(), sources, &mut *progress)?;
-    let mut command = Command::new(python);
-    command.args(["-B","-c","from module.webui.frontend import prepare_frontend; prepare_frontend(rebuild=True)"]);
-    isolate_python_child_environment(&mut command);
-    crate::nodejs::configure_command(&mut command, &node)?;
-    checked(&mut command, &cancel, "ReDawnUI 构建失败，请检查 Node.js 和前端依赖；原有源码未被覆盖。")?;
-    fs::write(record, fingerprint)?;
-    Ok(())
+    for directory in ["frontend/src", "frontend/public"] { source_hash(&root.join(directory), &mut digest)?; }
+    // TypeScript/Vite 配置在源码目录之外，也会改变产物。
+    if let Ok(entries) = fs::read_dir(root.join("frontend")) {
+        let mut paths = entries.collect::<std::io::Result<Vec<_>>>()?;
+        paths.sort_by_key(|entry| entry.file_name());
+        for entry in paths {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if entry.file_type()?.is_file() && ((name.starts_with("tsconfig") && name.ends_with(".json")) || name.starts_with("vite.config")) {
+                digest.update(name.as_bytes());
+                digest.update(fs::read(entry.path())?);
+            }
+        }
+    }
+    Ok(format!("{:x}", digest.finalize()))
+}
+
+fn build_frontend_at(
+    root: &Path, private: &Path, tools: &Path, python: &Path, sources: &Preferences,
+    cancel: Arc<AtomicBool>, progress: &mut impl FnMut(SplashUpdate), force: bool,
+) -> Result<()> {
+    let dist = root.join("frontend/dist");
+    let record = private.join("frontend-fingerprint.txt");
+    let fingerprint = frontend_fingerprint(root)?;
+    let mut selected_node = None;
+    frontend_build_steps(&dist, &record, &fingerprint, force, &cancel, |stage| {
+        let cwd = if stage == FrontendStage::Dependencies { root.join("frontend") } else { root.to_owned() };
+        let stage_name = if stage == FrontendStage::Dependencies { "dependencies" } else { "build" };
+        let _stage = tracing::info_span!("frontend", stage = stage_name, directory = %cwd.display()).entered();
+        match stage {
+            FrontendStage::Dependencies => {
+                let node = crate::nodejs::ensure(tools, python, cancel.clone(), sources, &mut *progress)?;
+                crate::nodejs::log_versions(&node, &cancel)?;
+                progress(SplashUpdate::loading(rust_i18n::t!("setup.installing_frontend_dependencies"), rust_i18n::t!("setup.installing_frontend_dependencies_detail"), 89));
+                let mut command = crate::nodejs::npm_command(&node)?;
+                command.args(["ci", "--include=dev", "--include=optional", "--no-audit", "--no-fund"]);
+                isolate_python_child_environment_for(&mut command, root, python, private);
+                command.current_dir(&cwd).env("npm_config_cache", private.join("npm-cache"));
+                crate::nodejs::configure_command(&mut command, &node)?;
+                apply_proxy_env(&mut command, sources);
+                crate::build_command::checked(&mut command, &cancel, &rust_i18n::t!("errors.frontend_dependencies_failed"))?;
+                selected_node = Some(node);
+            }
+            FrontendStage::Build => {
+                progress(SplashUpdate::loading(rust_i18n::t!("setup.building_frontend"), rust_i18n::t!("setup.building_frontend_detail"), 91));
+                let mut command = Command::new(python);
+                command.args(["-B", "-u", "-c", "from module.webui.frontend import prepare_frontend; prepare_frontend(rebuild=True)"]);
+                isolate_python_child_environment_for(&mut command, root, python, private);
+                crate::nodejs::configure_command(&mut command, selected_node.as_ref().expect("dependencies selected Node"))?;
+                apply_proxy_env(&mut command, sources);
+                crate::build_command::checked(&mut command, &cancel, &rust_i18n::t!("errors.frontend_build_failed"))?;
+            }
+        }
+        Ok(())
+    })
+}
+
+fn build_frontend(python: &Path, sources: &Preferences, cancel: Arc<AtomicBool>, progress: &mut impl FnMut(SplashUpdate), force: bool) -> Result<()> {
+    let root = azurpilot_repo_dir();
+    build_frontend_at(&root, &private_root_for(&root), &components::tools_dir(), python, sources, cancel, progress, force)
 }
 pub fn setup_azurpilot_repo(mut progress: impl FnMut(SplashUpdate), cancel: Arc<AtomicBool>, skip: bool, settings: &Settings) -> Result<()> {
     let root = azurpilot_repo_dir();
@@ -464,6 +552,151 @@ mod tests {
         assert!(reuse_frontend_build(false, &index, &record, "x"));
         assert!(!reuse_frontend_build(false, &index, &record, "y"));
         assert!(!reuse_frontend_build(true, &index, &record, "x"));
+    }
+
+    #[test]
+    fn frontend_rebuild_syncs_existing_dependencies_before_build_and_keeps_sources() {
+        let temp = tempfile::tempdir().unwrap();
+        let frontend = temp.path().join("frontend");
+        let dist = frontend.join("dist");
+        let record = temp.path().join("private/frontend-fingerprint.txt");
+        fs::create_dir_all(frontend.join("node_modules")).unwrap();
+        fs::write(frontend.join("node_modules/stale"), "old dependencies").unwrap();
+        for file in ["package.json", "package-lock.json", "source.ts"] { fs::write(frontend.join(file), "keep source").unwrap(); }
+        let mut stages = Vec::new();
+        frontend_build_steps(&dist, &record, "new", false, &AtomicBool::new(false), |stage| {
+            assert!(!record.exists(), "success marker must not exist during install/build");
+            stages.push(stage);
+            if stage == FrontendStage::Build {
+                fs::create_dir_all(&dist)?;
+                fs::write(dist.join("index.html"), "complete")?;
+            }
+            Ok(())
+        }).unwrap();
+        assert_eq!(stages, [FrontendStage::Dependencies, FrontendStage::Build]);
+        assert_eq!(fs::read_to_string(&record).unwrap(), "new");
+        for file in ["package.json", "package-lock.json", "source.ts"] { assert_eq!(fs::read_to_string(frontend.join(file)).unwrap(), "keep source"); }
+        assert_eq!(fs::read_to_string(frontend.join("node_modules/stale")).unwrap(), "old dependencies");
+        frontend_build_steps(&dist, &record, "new", false, &AtomicBool::new(false), |_| panic!("matching build must not run npm or Python")).unwrap();
+    }
+
+    #[test]
+    fn frontend_failed_ci_stops_before_build_and_invalidates_old_success() {
+        let temp = tempfile::tempdir().unwrap();
+        let dist = temp.path().join("dist");
+        let record = temp.path().join("record");
+        fs::create_dir(&dist).unwrap();
+        fs::write(dist.join("index.html"), "old output").unwrap();
+        fs::write(&record, "old").unwrap();
+        let mut stages = Vec::new();
+        let result = frontend_build_steps(&dist, &record, "new", false, &AtomicBool::new(false), |stage| {
+            stages.push(stage);
+            bail!("ci fixture failed")
+        });
+        assert!(result.unwrap_err().to_string().contains("ci fixture failed"));
+        assert_eq!(stages, [FrontendStage::Dependencies]);
+        assert!(!record.exists());
+        assert!(!reuse_frontend_build(false, &dist.join("index.html"), &record, "old"));
+    }
+
+    #[test]
+    fn frontend_partial_index_after_failed_rebuild_is_not_reused() {
+        let temp = tempfile::tempdir().unwrap();
+        let dist = temp.path().join("dist");
+        let record = temp.path().join("record");
+        // 旧指纹匹配，但 index 丢失；失败构建可能留下一个不完整的新 index。
+        fs::write(&record, "same").unwrap();
+        assert!(frontend_build_steps(&dist, &record, "same", false, &AtomicBool::new(false), |stage| {
+            if stage == FrontendStage::Build {
+                fs::create_dir(&dist)?;
+                fs::write(dist.join("index.html"), "partial")?;
+                bail!("build fixture failed");
+            }
+            Ok(())
+        }).is_err());
+        assert!(dist.join("index.html").is_file());
+        assert!(!record.exists());
+        let mut stages = Vec::new();
+        frontend_build_steps(&dist, &record, "same", false, &AtomicBool::new(false), |stage| {
+            stages.push(stage);
+            if stage == FrontendStage::Build { fs::write(dist.join("index.html"), "complete")?; }
+            Ok(())
+        }).unwrap();
+        assert_eq!(stages, [FrontendStage::Dependencies, FrontendStage::Build]);
+        assert!(reuse_frontend_build(false, &dist.join("index.html"), &record, "same"));
+    }
+
+    #[test]
+    fn frontend_missing_output_and_cancellation_do_not_record_success() {
+        let temp = tempfile::tempdir().unwrap();
+        let dist = temp.path().join("dist");
+        let record = temp.path().join("record");
+        assert!(frontend_build_steps(&dist, &record, "new", false, &AtomicBool::new(false), |_| Ok(())).is_err());
+        assert!(!record.exists());
+        let cancel = AtomicBool::new(false);
+        let mut stages = Vec::new();
+        assert!(frontend_build_steps(&dist, &record, "new", false, &cancel, |stage| {
+            stages.push(stage);
+            cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        }).is_err());
+        assert_eq!(stages, [FrontendStage::Dependencies]);
+        assert!(!record.exists());
+    }
+
+    #[test]
+    fn forced_frontend_rebuild_removes_only_generated_output_before_install() {
+        let temp = tempfile::tempdir().unwrap();
+        let dist = temp.path().join("frontend/dist");
+        let record = temp.path().join("record");
+        fs::create_dir_all(&dist).unwrap();
+        fs::write(&record, "same").unwrap();
+        fs::write(dist.join("index.html"), "old").unwrap();
+        fs::write(temp.path().join("frontend/source.ts"), "keep").unwrap();
+        assert!(frontend_build_steps(&dist, &record, "same", true, &AtomicBool::new(false), |_| {
+            assert!(!dist.exists());
+            assert!(!record.exists());
+            bail!("stop after invalidation")
+        }).is_err());
+        assert_eq!(fs::read_to_string(temp.path().join("frontend/source.ts")).unwrap(), "keep");
+    }
+
+    #[test]
+    fn frontend_fingerprint_tracks_build_inputs_but_not_generated_artifacts() {
+        let temp = tempfile::tempdir().unwrap();
+        fs::create_dir_all(temp.path().join("frontend/src")).unwrap();
+        fs::write(temp.path().join("frontend/src/main.ts"), "source").unwrap();
+        let original = frontend_fingerprint(temp.path()).unwrap();
+        fs::write(temp.path().join("frontend/tsconfig.app.tsbuildinfo"), "generated cache").unwrap();
+        fs::create_dir_all(temp.path().join("frontend/dist")).unwrap();
+        fs::write(temp.path().join("frontend/dist/index.html"), "generated HTML").unwrap();
+        assert_eq!(frontend_fingerprint(temp.path()).unwrap(), original);
+        fs::write(temp.path().join("frontend/vite.config.ts"), "changed input").unwrap();
+        assert_ne!(frontend_fingerprint(temp.path()).unwrap(), original);
+    }
+
+    #[test]
+    #[ignore = "builds only an explicitly prepared isolated frontend snapshot"]
+    fn real_frontend_pipeline_on_isolated_snapshot() {
+        let root = PathBuf::from(env::var_os("AZURPILOT_FRONTEND_TEST_ROOT").expect("isolated snapshot root"));
+        let private = PathBuf::from(env::var_os("AZURPILOT_FRONTEND_TEST_PRIVATE").expect("isolated private directory"));
+        let tools = PathBuf::from(env::var_os("AZURPILOT_FRONTEND_TEST_TOOLS").expect("isolated tools directory"));
+        let python = PathBuf::from(env::var_os("AZURPILOT_FRONTEND_TEST_PYTHON").expect("test Python"));
+        assert!(root.is_absolute() && private.is_absolute() && tools.is_absolute());
+        assert!(root.join(".launcher-isolated-frontend-test").is_file(), "refuse a repository not explicitly marked as a test snapshot");
+        let file = fs::File::create(private.with_extension("log")).unwrap();
+        let subscriber = tracing_subscriber::fmt().with_ansi(false).with_writer(Mutex::new(file)).finish();
+        let _trace = tracing::subscriber::set_default(subscriber);
+        let sources = Preferences::default();
+        let mut progress = |_| {};
+        build_frontend_at(&root, &private, &tools, &python, &sources, Arc::new(AtomicBool::new(false)), &mut progress, false).unwrap();
+        let record = private.join("frontend-fingerprint.txt");
+        let completed_record = fs::metadata(&record).unwrap().modified().unwrap();
+        let completed_index = fs::metadata(root.join("frontend/dist/index.html")).unwrap().modified().unwrap();
+        // 第二次必须在环境选择与 npm/Python 子进程之前直接复用。
+        build_frontend_at(&root, &private, Path::new("unavailable tools"), Path::new("unavailable Python"), &sources, Arc::new(AtomicBool::new(false)), &mut progress, false).unwrap();
+        assert_eq!(fs::metadata(record).unwrap().modified().unwrap(), completed_record);
+        assert_eq!(fs::metadata(root.join("frontend/dist/index.html")).unwrap().modified().unwrap(), completed_index);
     }
 
     #[test]

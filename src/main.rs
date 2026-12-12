@@ -14,6 +14,8 @@ mod backend_env;
 #[cfg(windows)]
 mod backend_process;
 mod cancel;
+/// 前端安装与构建命令：可取消、限量诊断输出与脱敏。
+mod build_command;
 /// 后端 WebUI v1 本机控制通道：托盘查询实例与启停调度器。
 mod control_api;
 mod format_util;

@@ -72,6 +72,8 @@ setup:
   action_elapsed: "%{action}，已執行約 %{secs} 秒。"
   download_python_title: "下載 Python"
   creating_venv_title: "建立虛擬環境"
+  installing_frontend_dependencies: "安裝前端依賴"
+  installing_frontend_dependencies_detail: "正在依鎖定檔安裝前端建置所需依賴（含開發依賴）。"
   building_frontend: "建構前端介面"
   building_frontend_detail: "正在建構 Web 介面所需的靜態資源（首次需要 Node.js）。"
   frontend_failed: "建構前端失敗"
@@ -182,6 +184,9 @@ autostart:
   set_failed: "設定開機自動啟動失敗：%{error}"
 
 errors:
+  frontend_dependencies_failed: "前端依賴安裝（npm ci）失敗。請查看啟動器日誌；原始碼已保留。"
+  frontend_build_failed: "前端建置（Python helper）失敗。請查看啟動器日誌；原始碼已保留。"
+  frontend_output_missing: "前端建置未產生 frontend/dist/index.html，未記錄成功。請查看啟動器日誌；原始碼已保留。"
   open_mirror_chyan_failed: "無法開啟 Mirror 醬官網（%{error}）"
   uv_not_found: "啟動器未內建 uv，且系統 PATH 中找不到 uv"
   write_uv_failed: "寫入內建 uv 到 %{path} 失敗"

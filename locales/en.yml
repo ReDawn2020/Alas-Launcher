@@ -72,6 +72,8 @@ setup:
   action_elapsed: "%{action}, running for about %{secs} seconds."
   download_python_title: "Download Python"
   creating_venv_title: "Create virtual environment"
+  installing_frontend_dependencies: "Installing frontend dependencies"
+  installing_frontend_dependencies_detail: "Installing locked frontend build dependencies, including development dependencies."
   building_frontend: "Building frontend"
   building_frontend_detail: "Building static assets for the web UI (Node.js required on first run)."
   frontend_failed: "Failed to build the frontend"
@@ -182,6 +184,9 @@ autostart:
   set_failed: "Failed to set autostart: %{error}"
 
 errors:
+  frontend_dependencies_failed: "Frontend dependency installation (npm ci) failed. Check the launcher log; source files are preserved."
+  frontend_build_failed: "Frontend build (Python helper) failed. Check the launcher log; source files are preserved."
+  frontend_output_missing: "The frontend build did not produce frontend/dist/index.html; success was not recorded. Check the launcher log; source files are preserved."
   open_mirror_chyan_failed: "Could not open the MirrorChyan website (%{error})"
   uv_not_found: "Launcher does not have built-in uv, and uv was not found in system PATH"
   write_uv_failed: "Failed to write built-in uv to %{path}"

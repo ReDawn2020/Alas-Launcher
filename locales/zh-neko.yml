@@ -72,6 +72,8 @@ setup:
   action_elapsed: "正在%{action}，已经努力了约 %{secs} 秒喵~ (,,• ֊ •,,)"
   download_python_title: "搬运 Python 喵"
   creating_venv_title: "搭建虚拟猫窝喵"
+  installing_frontend_dependencies: "安装前端依赖喵"
+  installing_frontend_dependencies_detail: "正在按锁文件安装前端构建所需依赖，开发依赖也会装好喵。"
   building_frontend: "手织前端界面喵"
   building_frontend_detail: "正在织造 Web 界面需要的漂亮衣服喵（首次需要 Node.js 织针哦）~ (*/ω＼*)"
   frontend_failed: "前端编织失败了喵呜(｡•́︿•̀｡)"
@@ -182,6 +184,9 @@ autostart:
   set_failed: "设置开机自启动失败了喵：%{error} (qwq)"
 
 errors:
+  frontend_dependencies_failed: "前端依赖安装（npm ci）失败了喵。请查看启动器日志；源码已保留喵。"
+  frontend_build_failed: "前端构建（Python helper）失败了喵。请查看启动器日志；源码已保留喵。"
+  frontend_output_missing: "前端构建未生成 frontend/dist/index.html，未记录成功喵。请查看启动器日志；源码已保留喵。"
   open_mirror_chyan_failed: "打不开 Mirror 酱官网喵（%{error}）"
   uv_not_found: "启动器未内置 uv，且系统 PATH 中找不到 uv 喵(qwq)"
   write_uv_failed: "写入内置 uv 到 %{path} 失败了喵呜"
