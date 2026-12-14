@@ -304,6 +304,8 @@ launcher:
   settings_download_source: "元件下載來源"
   settings_python_source: "Python 下載來源"
   settings_nodejs_source: "Node.js 下載來源"
+  settings_build_frontend: "在本機建置前端"
+  settings_build_frontend_hint: "預設使用儲存庫內的前端，缺少且無法還原時才在本機建置。開啟後依原始碼變更建置，於下次啟動或修復時生效。"
   settings_pypi_source: "PyPI 來源"
   settings_proxy: "本機代理"
   settings_use_proxy: "使用本機代理"

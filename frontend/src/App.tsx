@@ -157,10 +157,12 @@ export function App({ defaultAccentColor = "#4cc2ff" }: { defaultAccentColor?: s
   // 避免系统动画偏好覆盖用户在此处明确选择的播放设置。
   // 手动写 muted property，避免 WebView 对 React 静音属性处理不一致。
   useEffect(() => {
+    if (video.current) video.current.muted = !audioEnabled;
+  }, [mediaPrefsLoaded, audioEnabled, disableBackgroundVideo, videoSrc]);
+  useEffect(() => {
     const element = video.current;
     const sync = () => {
       if (!element) return;
-      element.muted = !audioEnabled;
       if (document.hidden || reducedMotion || disableBackgroundVideo) {
         element.pause();
       } else {
@@ -173,7 +175,7 @@ export function App({ defaultAccentColor = "#4cc2ff" }: { defaultAccentColor?: s
       document.removeEventListener("visibilitychange", sync);
       element?.pause();
     };
-  }, [mediaPrefsLoaded, reducedMotion, audioEnabled, disableBackgroundVideo, videoSrc]);
+  }, [mediaPrefsLoaded, reducedMotion, disableBackgroundVideo, videoSrc]);
   // CSS 动画（步骤文字淡入、进度填充过渡）随设置一并停用。
   useEffect(() => {
     document.documentElement.classList.toggle("reduced-motion", reducedMotion);
@@ -472,7 +474,7 @@ export function App({ defaultAccentColor = "#4cc2ff" }: { defaultAccentColor?: s
               {launching && (
                 <span
                   className={styles.launchFill}
-                  style={{ width: `${state?.progress?.progress ?? 0}%` }}
+                  style={{ transform: `scaleX(${Math.max(0, Math.min(100, state?.progress?.progress ?? 0)) / 100})` }}
                   aria-hidden="true"
                 />
               )}
@@ -692,6 +694,8 @@ export function App({ defaultAccentColor = "#4cc2ff" }: { defaultAccentColor?: s
           cancelLabel={t("cancel")}
           launchOnStartupLabel={t("settings_launch_on_startup")}
           autoStartServiceLabel={t("settings_auto_start_service")}
+          buildFrontendLabel={t("settings_build_frontend")}
+          buildFrontendHint={t("settings_build_frontend_hint")}
           keepWebviewOnTrayLabel={t("settings_keep_webview_tray")}
           reducedMotionLabel={t("settings_reduced_motion")}
           preventSleepLabel={t("settings_prevent_sleep")}

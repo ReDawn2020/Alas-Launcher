@@ -5,6 +5,8 @@ const keys = [
   "settings_download_source",
   "settings_python_source",
   "settings_nodejs_source",
+  "settings_build_frontend",
+  "settings_build_frontend_hint",
   "settings_pypi_source",
   "source_auto",
   "source_official",

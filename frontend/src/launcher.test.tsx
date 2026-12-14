@@ -153,6 +153,22 @@ describe("launcher settings", () => {
     fireEvent.click(screen.getByRole("switch", { name: "Start the service on launch" }));
     await waitFor(() => expect(bridge.command).toHaveBeenCalledWith("settings_set", { settings: { ...media, autoStartService: true } }));
   });
+  it("defaults to the bundled frontend and saves local builds without starting a task", async () => {
+    mockSettings(resolveSettings({ preventSleep: true }));
+    await mount();
+    await openSettings();
+    const toggle = () => screen.getByRole("switch", { name: "Build frontend locally" });
+    expect(toggle()).toHaveProperty("checked", false);
+    fireEvent.click(toggle());
+    await waitFor(() => expect(bridge.command).toHaveBeenCalledWith("settings_set", {
+      settings: resolveSettings({ preventSleep: true, buildFrontend: true }),
+    }));
+    cleanup();
+    await mount();
+    await openSettings();
+    expect(toggle()).toHaveProperty("checked", true);
+    expect(bridge.command.mock.calls.some(([name]) => /launcher_(start|repair)/.test(name))).toBe(false);
+  });
   it("saves named mirrors without showing URL paths", async () => {
     mockSettings();
     await mount();
@@ -267,6 +283,14 @@ describe("install directory", () => {
     const toggle = await screen.findByRole("button", { name: "Install directory & repository" });
     expect(toggle.getAttribute("aria-expanded")).toBe("false");
     expect(screen.queryByRole("textbox", { name: "Repository URL" })).toBeNull();
+    expect(bridge.command.mock.calls.some(([name]) => name === "repository_get" || name === "repository_directory_get")).toBe(false);
+    fireEvent.click(toggle);
+    const branch = await screen.findByRole("textbox", { name: "Branch" });
+    fireEvent.change(branch, { target: { value: "draft" } });
+    fireEvent.click(toggle);
+    fireEvent.click(toggle);
+    expect(branch).toHaveProperty("value", "draft");
+    expect(bridge.command.mock.calls.filter(([name]) => name === "repository_get")).toHaveLength(1);
   });
   it("restarts the launcher after closing settings when the install directory is not applied", async () => {
     bridge.command.mockImplementation(async (name: string) => {
@@ -346,8 +370,12 @@ describe("background media", () => {
     await waitFor(() => expect(video()).toHaveProperty("muted", false));
     const element = video();
     const source = element.src;
+    vi.mocked(element.pause).mockClear();
+    vi.mocked(element.play).mockClear();
     fireEvent.click(audio);
     await waitFor(() => expect(element).toHaveProperty("muted", true));
+    expect(element.pause).not.toHaveBeenCalled();
+    expect(element.play).not.toHaveBeenCalled();
     expect(video()).toBe(element);
     expect(video().src).toBe(source);
     fireEvent.click(disabled);
@@ -676,6 +704,7 @@ describe("snapshot ordering and progress", () => {
       uv_progress: { progress: 65, detail: "Dependencies", task_id: 1 }, is_error: false, terminal: false, sequence: 1,
     } });
     const button = screen.getByRole("button", { name: "Preparing" });
+    expect(button.querySelector<HTMLElement>("span[style*='scaleX']")?.style.transform).toBe("scaleX(0.805)");
     expect(button).toHaveProperty("disabled", false);
     fireEvent.click(button);
     expect(screen.getByText(/Click again to cancel/)).toBeTruthy();

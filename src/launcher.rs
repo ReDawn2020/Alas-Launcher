@@ -520,11 +520,7 @@ impl Launcher {
                 setup::repair_environment(
                     |u| controller.publish(task, u),
                     cancel,
-                    &controller
-                        .app
-                        .state::<Arc<crate::settings::Store>>()
-                        .get()
-                        .sources,
+                    &controller.app.state::<Arc<crate::settings::Store>>().get(),
                 )?;
                 controller.change(|m| {
                     if m.accepts(task) {
@@ -1030,9 +1026,10 @@ action_command!(launcher_repair, repair);
 action_command!(launcher_cancel_and_exit, exit);
 action_command!(launcher_cancel, cancel_task);
 #[tauri::command]
-fn repository_get(window: WebviewWindow) -> Result<crate::repository::Repository, String> {
+async fn repository_get(window: WebviewWindow) -> Result<crate::repository::Repository, String> {
     authorize(&window, true)?;
-    crate::repository::get().map_err(|error| format!("{error:#}"))
+    tauri::async_runtime::spawn_blocking(crate::repository::get).await
+        .map_err(|error| error.to_string())?.map_err(|error| format!("{error:#}"))
 }
 #[tauri::command]
 fn repository_set(window: WebviewWindow, controller: State<'_, Arc<Launcher>>, repository: crate::repository::Repository) -> Result<crate::repository::Repository, String> {
@@ -1090,9 +1087,10 @@ fn repository_directory_snapshot() -> RepositoryDirectory {
 }
 
 #[tauri::command]
-fn repository_directory_get(window: WebviewWindow) -> Result<RepositoryDirectory, String> {
+async fn repository_directory_get(window: WebviewWindow) -> Result<RepositoryDirectory, String> {
     authorize(&window, true)?;
-    Ok(repository_directory_snapshot())
+    tauri::async_runtime::spawn_blocking(repository_directory_snapshot).await
+        .map_err(|error| error.to_string())
 }
 
 #[tauri::command]

@@ -303,6 +303,8 @@ launcher:
   settings_download_source: "组件下载源喵"
   settings_python_source: "Python 下载源喵"
   settings_nodejs_source: "Node.js 下载源喵"
+  settings_build_frontend: "本地构建前端喵"
+  settings_build_frontend_hint: "默认用仓库自带的前端，缺失且无法恢复时才在本机构建喵。开启后按源码变化构建，下次启动或修复时生效。"
   settings_pypi_source: "PyPI 仓库源喵"
   settings_proxy: "本地代理喵"
   settings_use_proxy: "用本地代理喵"

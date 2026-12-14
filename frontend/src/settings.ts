@@ -5,6 +5,7 @@ export function resolveSettings(value?: Partial<LauncherSettings> | null): Launc
   return {
     launchOnStartup: value?.launchOnStartup ?? false,
     autoStartService: value?.autoStartService ?? false,
+    buildFrontend: value?.buildFrontend ?? false,
     keepWebviewOnTray: value?.keepWebviewOnTray ?? false,
     reducedMotion: value?.reducedMotion ?? false,
     disableBackgroundVideo: value?.disableBackgroundVideo ?? false,

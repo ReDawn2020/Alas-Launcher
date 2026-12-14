@@ -11,6 +11,7 @@ use tracing::{info, warn};
 pub struct Settings {
     pub launch_on_startup: bool,
     pub auto_start_service: bool,
+    pub build_frontend: bool,
     pub keep_webview_on_tray: bool,
     pub reduced_motion: bool,
     /// 关闭背景视频时改用图片；默认仍允许播放视频。
@@ -67,6 +68,7 @@ impl Store {
         Settings {
             launch_on_startup: boolean("launchOnStartup"),
             auto_start_service: boolean("autoStartService"),
+            build_frontend: boolean("buildFrontend"),
             keep_webview_on_tray: boolean("keepWebviewOnTray"),
             reduced_motion: boolean("reducedMotion"),
             disable_background_video: boolean("disableBackgroundVideo"),
@@ -96,6 +98,7 @@ impl Store {
         for (key, value) in [
             ("launchOnStartup", settings.launch_on_startup),
             ("autoStartService", settings.auto_start_service),
+            ("buildFrontend", settings.build_frontend),
             ("keepWebviewOnTray", settings.keep_webview_on_tray),
             ("reducedMotion", settings.reduced_motion),
             ("disableBackgroundVideo", settings.disable_background_video),
@@ -281,6 +284,7 @@ mod tests {
                 "customBackgroundImage": "existing.png"
             })).unwrap(),
         ] {
+            assert!(!settings.build_frontend);
             assert!(!settings.audio_enabled);
             assert!(!settings.disable_background_video);
             assert!(settings.custom_background_video.is_none());
@@ -293,6 +297,7 @@ mod tests {
         let mut settings = store.get();
         settings.launch_on_startup = true;
         settings.auto_start_service = true;
+        settings.build_frontend = true;
         settings.keep_webview_on_tray = true;
         settings.reduced_motion = true;
         settings.prevent_sleep = true;
@@ -313,6 +318,7 @@ mod tests {
             let value = serde_json::to_value(store.get()).unwrap();
             assert_eq!(value, serde_json::to_value(&settings).unwrap());
             assert_eq!(value["audioEnabled"], true);
+            assert_eq!(value["buildFrontend"], true);
             assert_eq!(value["disableBackgroundVideo"], true);
             assert_eq!(value["customBackgroundVideo"], "video.webm");
             for key in ["updateChannel", "updateSource", "mirrorChyanCdk", "skipUpdate"] {
@@ -321,6 +327,7 @@ mod tests {
         }
         // 关闭代理只改变开关，仍保留用户填写的地址。
         settings.sources.use_proxy = false;
+        settings.build_frontend = false;
         settings.audio_enabled = false;
         settings.disable_background_video = false;
         settings.custom_background_video = None;

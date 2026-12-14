@@ -449,9 +449,19 @@ fn build_frontend_at(
     })
 }
 
-fn build_frontend(python: &Path, sources: &Preferences, cancel: Arc<AtomicBool>, progress: &mut impl FnMut(SplashUpdate), force: bool) -> Result<()> {
+fn prepare_frontend(python: &Path, settings: &Settings, cancel: Arc<AtomicBool>, progress: &mut impl FnMut(SplashUpdate), updated: bool) -> Result<()> {
     let root = azurpilot_repo_dir();
-    build_frontend_at(&root, &private_root_for(&root), &components::tools_dir(), python, sources, cancel, progress, force)
+    if !settings.build_frontend && repository::use_bundled_frontend(&root, &cancel)? {
+        info!("Using the bundled frontend; skipping local build and Node.js setup");
+        return Ok(());
+    }
+    let private = private_root_for(&root);
+    if !repository::frontend_ready(&root.join("frontend/dist")) {
+        // 即使源码指纹没变，缺失的资源也不能沿用旧的构建成功记录。
+        let record = private.join("frontend-fingerprint.txt");
+        if record.is_file() { fs::remove_file(record)?; }
+    }
+    build_frontend_at(&root, &private, &components::tools_dir(), python, &settings.sources, cancel, progress, updated && settings.build_frontend)
 }
 pub fn setup_azurpilot_repo(mut progress: impl FnMut(SplashUpdate), cancel: Arc<AtomicBool>, skip: bool, settings: &Settings) -> Result<Option<crate::environment_cleanup::EnvironmentUse>> {
     let root = azurpilot_repo_dir();
@@ -492,17 +502,18 @@ pub fn setup_azurpilot_repo(mut progress: impl FnMut(SplashUpdate), cancel: Arc<
         );
     }
     let prepared = prepare_python(&root, &settings.sources, cancel.clone(), &mut progress, false)?;
-    build_frontend(&prepared.path, &settings.sources, cancel.clone(), &mut progress, repository_updated)?;
+    prepare_frontend(&prepared.path, settings, cancel.clone(), &mut progress, repository_updated)?;
     progress(SplashUpdate::loading(rust_i18n::t!("setup.finishing"), rust_i18n::t!("setup.ready_to_launch"), 94));
     Ok(prepared.usage)
 }
-pub fn repair_environment(mut progress: impl FnMut(SplashUpdate), cancel: Arc<AtomicBool>, sources: &Preferences) -> Result<()> {
+pub fn repair_environment(mut progress: impl FnMut(SplashUpdate), cancel: Arc<AtomicBool>, settings: &Settings) -> Result<()> {
+    let sources = &settings.sources;
     let root = azurpilot_repo_dir();
     let _session = crate::runtime_ownership::Scope::enter(crate::runtime_ownership::Session::create(&repository::data_dir(), &repository::repository_key(&root))?);
     crate::environment_cleanup::recover_previous_sessions(&repository::data_dir(), &repository::repository_key(&root), &cancel)?;
     components::repair(&root, &mut progress, cancel.clone(), sources)?;
     let prepared = prepare_python(&root, sources, cancel.clone(), &mut progress, true)?;
-    build_frontend(&prepared.path, sources, cancel, &mut progress, false)
+    prepare_frontend(&prepared.path, settings, cancel, &mut progress, false)
 }
 
 #[cfg(test)]
@@ -536,7 +547,7 @@ mod tests {
         let cancel = Arc::new(AtomicBool::new(false));
         let sources = Preferences::default();
         let prepared = prepare_python(&root, &sources, cancel.clone(), &mut |_| {}, false).unwrap();
-        build_frontend(&prepared.path, &sources, cancel, &mut |_| {}, false).unwrap();
+        prepare_frontend(&prepared.path, &Settings { sources, ..Default::default() }, cancel, &mut |_| {}, false).unwrap();
         assert!(prepared.path.is_file());
         assert!(runtime_record().is_file());
     }

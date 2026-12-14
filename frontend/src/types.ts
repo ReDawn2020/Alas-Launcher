@@ -65,6 +65,7 @@ export interface Context {
 export interface LauncherSettings {
   launchOnStartup: boolean;
   autoStartService: boolean;
+  buildFrontend: boolean;
   keepWebviewOnTray: boolean;
   reducedMotion: boolean;
   disableBackgroundVideo: boolean;

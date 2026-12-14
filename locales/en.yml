@@ -305,6 +305,8 @@ launcher:
   settings_download_source: "Component source"
   settings_python_source: "Python source"
   settings_nodejs_source: "Node.js source"
+  settings_build_frontend: "Build frontend locally"
+  settings_build_frontend_hint: "By default, use the bundled frontend and build only if it cannot be restored. Turn on to build from source on changes, starting with the next launch or repair."
   settings_pypi_source: "PyPI source"
   settings_proxy: "Local proxy"
   settings_use_proxy: "Use local proxy"

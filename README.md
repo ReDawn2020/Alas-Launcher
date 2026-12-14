@@ -7,7 +7,7 @@
 - Windows、macOS、Linux 桌面窗口；全部五种语言（简中、繁中、英语、日语、猫娘语）。
 - 启动、停止、托盘与调度器控制、系统通知、日志导出、开机自启和防睡眠。
 - 内置循环背景视频、自定义视频与图片、背景音乐开关、主题强调色与减弱动画。
-- 自动准备 Python、Git、ADB、Node.js 和依赖；有 `pyproject.toml` 和 `uv.lock` 的项目使用私有 uv 锁定同步，旧版继续复用兼容环境。
+- 自动准备 Python、Git、ADB 和依赖。仅需本地构建 WebUI 时才准备 Node.js。有 `pyproject.toml` 和 `uv.lock` 的项目使用私有 uv 锁定同步，旧版继续复用兼容环境。
 - 启动时更新脚本仓库；设置中可独立编辑仓库地址和分支。
 
 保留自建 Gitea 的启动器更新（发布见 `docs/launcher-update-ai-runbook.md`）；原项目更新服务器、金丝雀通道、Mirror 酱与测试到期限制保持移除。
@@ -26,7 +26,9 @@ ALASLauncher.exe --repo-dir C:\path\to\Alas
 
 也支持 `ALAS_REPO_DIR` / `AZURPILOT_REPO_DIR`，需要指定已有 Python 时可用 `ALAS_PYTHON`。也可以在设置页的「安装目录」里浏览指定一个文件夹（其中放 `.alas` 运行数据和 `Alas` 源码；浏览选中即自动保存，关闭设置窗口后自动重启生效；设置保存在注册表/用户配置目录，不会在 exe 旁生成文件；命令行参数与上述环境变量优先）。源码开发运行时会识别相邻的 `Alas` 目录。
 
-“代码仓库”设置默认读取本地 origin 和当前分支；若还没在启动器里保存过设置，第一次启动会使用构建时写入的默认仓库（`AZURPILOT_DEFAULT_REPOSITORY` / `AZURPILOT_DEFAULT_BRANCH`）直接克隆，没有默认值时才引导填写；已有仓库则沿用其 `config/deploy.yaml` 的 `Git.Repository` / `Git.Branch`（与老启动器一致）。保存会同时写入 `config/deploy.yaml` 的这两行（其余配置不动），下次启动才拉取代码。更新沿用上游 `deploy.git` 的语义：把仓库跟踪的文件强制对齐到所选分支（等价 `reset --hard`），你额外放进仓库的未跟踪文件不会被清理，启动器也不改写 origin；未提交的跟踪文件修改和本地提交会被丢弃。每次启动若仓库更新到了新提交，启动器会删除本地前端构建产物并完整重建一次。不要把登录令牌嵌入仓库地址；私有仓库请使用 Git 凭据管理或 SSH。
+“代码仓库”设置默认读取本地 origin 和当前分支；若还没在启动器里保存过设置，第一次启动会使用构建时写入的默认仓库（`AZURPILOT_DEFAULT_REPOSITORY` / `AZURPILOT_DEFAULT_BRANCH`）直接克隆，没有默认值时才引导填写；已有仓库则沿用其 `config/deploy.yaml` 的 `Git.Repository` / `Git.Branch`（与老启动器一致）。保存会同时写入 `config/deploy.yaml` 的这两行（其余配置不动），下次启动才拉取代码。更新沿用上游 `deploy.git` 的语义：把仓库跟踪的文件强制对齐到所选分支（等价 `reset --hard`），你额外放进仓库的未跟踪文件不会被清理，启动器也不改写 origin；未提交的跟踪文件修改和本地提交会被丢弃。不要把登录令牌嵌入仓库地址；私有仓库请使用 Git 凭据管理或 SSH。
+
+「设置 → 启动与运行 → 本地构建前端」默认关闭。下次启动或修复时优先使用仓库自带的 WebUI，缺失且无法从本地提交恢复时才回退到本机构建。开启可恢复原有按提交和源码指纹构建的行为。开关只影响 WebUI，不影响启动器自身打包。
 
 运行环境的兼容策略与平台限制见 [本地 Alas 适配说明](docs/local-alas.md)。
 

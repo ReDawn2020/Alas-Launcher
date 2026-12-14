@@ -461,6 +461,40 @@ pub(crate) fn update(root: &Path, cancel: &AtomicBool, proxy: Option<&str>) -> R
     Ok(outcome)
 }
 
+/// 仅接受当前提交带的入口，避免切换分支后误用未跟踪的产物。
+pub(crate) fn use_bundled_frontend(root: &Path, cancel: &AtomicBool) -> Result<bool> {
+    ensure_not_cancelled(cancel)?;
+    let dist = root.join("frontend/dist");
+    if !root.join(".git").exists() { return Ok(frontend_ready(&dist)); }
+    let Some(git) = crate::components::available_tool(root, "git") else { return Ok(false); };
+    let entry = run_git(&git, root, &["ls-tree", "--name-only", "HEAD", "--", "frontend/dist/index.html"], cancel, None)?;
+    if !entry.success() || entry.text() != "frontend/dist/index.html" { return Ok(false); }
+    if frontend_ready(&dist) { return Ok(true); }
+    // 限于工作树中的已跟踪前端文件，不删除其他文件、不改暂存区、不访问远端。
+    let restored = run_git(&git, root, &["restore", "--source=HEAD", "--worktree", "--overlay", "--", "frontend/dist"], cancel, None)?;
+    Ok(restored.success() && frontend_ready(&dist))
+}
+
+/// 检查 Vite 入口及直接依赖，不遍历图片库或前端源码。
+pub(crate) fn frontend_ready(dist: &Path) -> bool {
+    let Ok(html) = fs::read_to_string(dist.join("index.html")) else { return false; };
+    let mut script = false;
+    for tag in html.split('<').skip(1) {
+        let Some((tag, _)) = tag.split_once('>') else { continue; };
+        let attr = if tag.starts_with("script ") { "src=" } else if tag.starts_with("link ") { "href=" } else { continue; };
+        let Some((_, value)) = tag.split_once(attr) else { continue; };
+        let path = value.trim_start_matches(['"', '\'']).split(['"', '\'', '?', '#']).next().unwrap_or_default();
+        let path = path.strip_prefix("./").or_else(|| path.strip_prefix('/')).unwrap_or(path);
+        if !path.starts_with("assets/") { continue; }
+        if !Path::new(path).components().all(|part| matches!(part, std::path::Component::Normal(_)))
+            || !dist.join(path).metadata().is_ok_and(|file| file.is_file() && file.len() > 0) {
+            return false;
+        }
+        script |= attr == "src=" && (path.ends_with(".js") || path.ends_with(".mjs"));
+    }
+    script
+}
+
 /// 读取 Alas `config/deploy.yaml` 中的 Git.Repository / Git.Branch。
 /// 与 `deploy.git` 使用同一份配置，不打印地址中的凭据。
 fn deploy_selection(root: &Path) -> Option<Repository> {
@@ -647,6 +681,30 @@ mod tests {
         cmd(&source, &["init", "-b", "main"]); commit(&source, "one");
         cmd(temp.path(), &["clone", source.to_str().unwrap(), local.to_str().unwrap()]);
         (temp, source, local)
+    }
+    #[test]
+    fn bundled_frontend_uses_current_commit_and_restores_missing_assets_only_in_dist() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let dist = root.join("frontend/dist");
+        let cancel = AtomicBool::new(false);
+        fs::create_dir_all(dist.join("assets")).unwrap();
+        fs::write(dist.join("index.html"), r#"<script src="./assets/main.js"></script><link href='/assets/main.css?v=1'>"#).unwrap();
+        fs::write(dist.join("assets/main.js"), "bundle").unwrap();
+        assert!(!use_bundled_frontend(root, &cancel).unwrap());
+        fs::write(dist.join("assets/main.css"), "css").unwrap();
+        assert!(use_bundled_frontend(root, &cancel).unwrap());
+        cmd(root, &["init", "-b", "main"]);
+        cmd(root, &["-c", "user.name=Test", "-c", "user.email=test@invalid", "commit", "--allow-empty", "-qm", "empty"]);
+        assert!(!use_bundled_frontend(root, &cancel).unwrap());
+        commit(root, "bundle");
+        fs::write(root.join("tracked.txt"), "keep").unwrap();
+        fs::write(dist.join("extra"), "keep").unwrap();
+        fs::remove_file(dist.join("assets/main.js")).unwrap();
+        assert!(use_bundled_frontend(root, &cancel).unwrap());
+        assert_eq!(fs::read_to_string(root.join("tracked.txt")).unwrap(), "keep");
+        assert!(dist.join("extra").is_file());
+        assert!(use_bundled_frontend(root, &AtomicBool::new(true)).is_err());
     }
     #[test]
     fn display_and_saved_url_remove_credentials_queries_and_fragments() {

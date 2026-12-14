@@ -141,6 +141,8 @@ export function SettingsDialog({
   cancelLabel,
   launchOnStartupLabel,
   autoStartServiceLabel,
+  buildFrontendLabel,
+  buildFrontendHint,
   keepWebviewOnTrayLabel,
   reducedMotionLabel,
   disableBackgroundVideoLabel,
@@ -206,6 +208,8 @@ export function SettingsDialog({
   cancelLabel: string;
   launchOnStartupLabel: string;
   autoStartServiceLabel: string;
+  buildFrontendLabel: string;
+  buildFrontendHint: string;
   keepWebviewOnTrayLabel: string;
   reducedMotionLabel: string;
   disableBackgroundVideoLabel: string;
@@ -225,6 +229,7 @@ export function SettingsDialog({
   onClose: () => void;
 }) {
   const [settings, setSettings] = useState<LauncherSettings | null>(null);
+  const [closing, setClosing] = useState(false);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
   const [colorOpen, setColorOpen] = useState(false);
@@ -238,6 +243,7 @@ export function SettingsDialog({
   const [repositoryDirectorySaved, setRepositoryDirectorySaved] = useState(false);
   const [restartPending, setRestartPending] = useState(false);
   const [setupOpen, setSetupOpen] = useState(defaultSetupOpen);
+  const [setupRequested, setSetupRequested] = useState(defaultSetupOpen);
   const [updateInfo, setUpdateInfo] = useState<UpdateStatus | null>(null);
   const [updateBusy, setUpdateBusy] = useState(false);
   const [updateError, setUpdateError] = useState("");
@@ -249,6 +255,12 @@ export function SettingsDialog({
     void command<LauncherSettings>("settings_get")
       .then((value) => { if (!disposed) { setSettings(resolveSettings(value)); setProxyDraft(value?.proxy ?? null); } })
       .catch((error) => { if (!disposed) setError(String(error)); });
+    return () => { disposed = true; };
+  }, []);
+  // 第一次展开才检查目录。折叠再展开复用草稿，不重复读取或覆盖编辑。
+  useEffect(() => {
+    if (!setupRequested) return;
+    let disposed = false;
     void command<RepositorySettings>("repository_get")
       .then((value) => {
         if (!disposed && value) { setRepository(value); setRepositoryDraft(value); }
@@ -265,7 +277,7 @@ export function SettingsDialog({
     return () => {
       disposed = true;
     };
-  }, []);
+  }, [setupRequested]);
   const persistSettings = async (next: LauncherSettings, previous: LauncherSettings, refreshImage = false) => {
     try {
       const result = await command<LauncherSettings>("settings_set", { settings: next });
@@ -377,14 +389,24 @@ export function SettingsDialog({
     } catch (error) { setError(String(error)); }
     finally { savingRef.current = false; setSaving(false); }
   };
-  // 关闭整个设置窗口：有尚未生效的安装目录改动时自动重启，不再让用户手动选择。
+  // 等 Fluent 的退出动效结束再卸载。窗口隐藏或渲染时钟停滞时也能关闭。
+  useEffect(() => {
+    if (!closing) return;
+    const timeout = window.setTimeout(onClose, 400);
+    return () => window.clearTimeout(timeout);
+  }, [closing, onClose]);
   const closeSettings = () => {
     if (restartPending) {
       setRestartPending(false);
       // 重启会退出当前进程，等待失败也只记录，不影响关闭窗口。
       void command("launcher_restart").catch(() => {});
     }
-    onClose();
+    if (restartPending || document.hidden || settings?.reducedMotion ||
+        matchMedia("(prefers-reduced-motion: reduce)").matches || !Element.prototype.animate) {
+      onClose();
+    } else {
+      setClosing(true);
+    }
   };
   const fillLabel = (template: string, params: Record<string, string>) =>
     template.replace(/%\{(\w+)\}/g, (_, name: string) => params[name] ?? `%{${name}}`);
@@ -414,7 +436,8 @@ export function SettingsDialog({
   };
   return (
     <Dialog
-      open
+      open={!closing}
+      surfaceMotion={{ onMotionFinish: (_, data) => { if (data.direction === "exit") onClose(); } }}
       modalType="alert"
       aria-labelledby="settings-title"
       onOpenChange={(_event, data) => {
@@ -432,12 +455,12 @@ export function SettingsDialog({
                   <button type="button"
                     className={`${styles.setupToggle}${setupOpen ? ` ${styles.setupToggleOpen}` : ""}`}
                     aria-expanded={setupOpen}
-                    onClick={() => setSetupOpen((open) => !open)}>
+                    onClick={() => { setSetupRequested(true); setSetupOpen((open) => !open); }}>
                     <span>{setupGroupLabel}</span>
                     <ChevronDown16Regular className={styles.setupToggleIcon} />
                   </button>
                 </div>
-                {setupOpen && (
+                <div className={styles.setupPanel} data-open={setupOpen} inert={!setupOpen}>
                   <div className={styles.setupBody}>
                     <p className={styles.repositoryHint}>{repositoryDirHint}</p>
                     {repositoryDirectory?.warning && (
@@ -505,7 +528,7 @@ export function SettingsDialog({
                       </div>
                     </form>}
                   </div>
-                )}
+                </div>
                 <div className={styles.settingsGroupTitle}>{updateGroupLabel}</div>
                 <p className={styles.repositoryHint}>
                   {updateCurrentLabel}: {currentVersion}
@@ -689,6 +712,12 @@ export function SettingsDialog({
                     }} />
                 </SettingCard>
                 <div className={styles.settingsGroupTitle}>{startupGroupLabel}</div>
+                <SettingCard icon={Code16Regular} title={buildFrontendLabel}>
+                  <Switch aria-label={buildFrontendLabel} aria-describedby="build-frontend-hint" disabled={saving}
+                    checked={settings.buildFrontend}
+                    onChange={(_event, data) => void update({ buildFrontend: data.checked })} />
+                </SettingCard>
+                <p id="build-frontend-hint" className={styles.repositoryHint}>{buildFrontendHint}</p>
                 <SettingCard icon={Flash16Regular}
                   title={platform === "windows" ? launchOnStartupLabel : `${launchOnStartupLabel}（${unsupportedLabel}）`}>
                   <Switch aria-label={launchOnStartupLabel}

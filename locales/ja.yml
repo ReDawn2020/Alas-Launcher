@@ -305,6 +305,8 @@ launcher:
   settings_download_source: "コンポーネントの取得元"
   settings_python_source: "Python の取得元"
   settings_nodejs_source: "Node.js の取得元"
+  settings_build_frontend: "フロントエンドをローカルでビルド"
+  settings_build_frontend_hint: "通常はリポジトリに同梱のものを使用し、欠損を復元できない場合にビルドします。オンにすると次回の起動・修復からソースの変更に応じてビルドします。"
   settings_pypi_source: "PyPI の取得元"
   settings_proxy: "ローカルプロキシ"
   settings_use_proxy: "ローカルプロキシを使用"
