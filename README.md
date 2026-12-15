@@ -32,6 +32,8 @@ ALASLauncher.exe --repo-dir C:\path\to\Alas
 
 运行环境的兼容策略与平台限制见 [本地 Alas 适配说明](docs/local-alas.md)。
 
+WebUI 端口被占用时，首页的占用确认框会列出监听进程和 PID；只有用户同意后，启动器才会重新核对进程身份并终止允许的占用进程，再继续启动。未知归属程序不会被自动结束。
+
 Linux ARM64 与 x86_64 的 Docker 构建、浏览器运行及镜像导出见 [Docker 使用说明](docker/README.md)。两种架构分别使用 `docker/linux-arm64` 与 `docker/linux-amd64` 的 Compose；可用 `python tools/package_docker.py --output-dir dist/docker` 生成独立构建包。
 
 ## 构建与验证

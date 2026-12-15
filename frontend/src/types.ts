@@ -28,6 +28,12 @@ export interface CrashReport {
   /** 原始日志/Traceback，可展开查看。 */
   detail: string;
 }
+export interface ConflictProcess {
+  pid: number;
+  name: string;
+  reason: string;
+  allowed: boolean;
+}
 export interface Snapshot {
   sequence: number;
   task_id: number;
@@ -47,6 +53,7 @@ export interface Snapshot {
   crash: CrashReport | null;
   connection_error: string | null;
   message: string | null;
+  conflict: ConflictProcess[] | null;
   can_start: boolean;
   can_deploy: boolean;
   can_repair: boolean;

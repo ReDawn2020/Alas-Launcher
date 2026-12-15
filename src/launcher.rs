@@ -84,6 +84,8 @@ pub(crate) struct Snapshot {
     pub crash: Option<CrashReport>,
     pub connection_error: Option<String>,
     pub message: Option<String>,
+    /// 启动或运行时的端口占用进程，供首页冲突对话框展示与用户确认。
+    pub conflict: Option<Vec<crate::process_conflict::ConflictProcess>>,
     pub can_start: bool,
     pub can_deploy: bool,
     pub can_repair: bool,
@@ -123,6 +125,7 @@ impl Model {
                 crash: None,
                 connection_error: None,
                 message: None,
+                conflict: None,
                 can_start: false,
                 can_deploy: false,
                 can_repair: false,
@@ -189,6 +192,7 @@ impl Model {
         self.view.progress = None;
         self.view.error = None;
         self.view.error_code = None;
+        self.view.conflict = None;
         self.view.message = None;
         if operation == Operation::Check {
             self.view.update_checked = false;
@@ -230,6 +234,7 @@ impl Model {
                     self.view.error_hint = None;
                     self.view.crash = None;
                     self.view.progress = None;
+                    self.view.conflict = None;
                 }
                 Err(error) => {
                     self.view.phase = Phase::Error;
@@ -242,6 +247,7 @@ impl Model {
                     }
                     self.view.error = Some(text);
                     self.view.error_code = code;
+                    self.view.conflict = None;
                 }
             }
         }
@@ -388,11 +394,19 @@ impl Launcher {
 
     fn finish(&self, task: u64, result: Result<()>) {
         let failed = result.is_err();
+        let conflicts = result
+            .as_ref()
+            .err()
+            .and_then(|error| error.downcast_ref::<StartupConflict>())
+            .map(|conflict| conflict.conflicts.clone());
         let deployment_required =
             crate::components::deployment_required(&setup::azurpilot_repo_dir());
         self.change(|m| {
             m.view.deployment_required = deployment_required;
             m.finish(task, result);
+            if let Some(conflicts) = conflicts {
+                m.view.conflict = Some(conflicts);
+            }
         });
         if failed && !self.lock_model().exiting {
             // 带分类退出码的崩溃已写入 Snapshot.crash，弹出独立崩溃报告窗口。
@@ -461,10 +475,37 @@ impl Launcher {
             model.view.deployment_required = deployment_required;
             model.touch();
         });
+        if self.snapshot().can_start {
+            match crate::process_conflict::inspect(self.port) {
+                Ok(conflicts) if !conflicts.is_empty() => {
+                    self.change(|model| {
+                        model.view.error = Some(t!("launcher.conflict_title").to_string());
+                        model.view.error_hint = Some(t!("launcher.conflict_body").to_string());
+                        model.view.conflict = Some(conflicts);
+                        model.view.phase = Phase::Error;
+                        model.touch();
+                    });
+                    let _ = show_launcher_home(&self.app);
+                    return Ok(());
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    warn!("Unable to inspect startup conflicts: {error:#}");
+                }
+            }
+        }
         let (task, cancel) = self.begin(Operation::Start)?;
         let controller = self.clone();
         thread::spawn(move || {
             let result = (|| {
+                let conflicts = crate::process_conflict::inspect(controller.port)
+                    .unwrap_or_else(|error| {
+                        warn!("Unable to inspect startup conflicts: {error:#}");
+                        Vec::new()
+                    });
+                if !conflicts.is_empty() {
+                    return Err(with_conflict(anyhow::anyhow!("{}", t!("launcher.conflict_blocked")), conflicts));
+                }
                 crate::backend::wait_for_previous_cleanup(&cancel)?;
                 let environment = setup_azurpilot_repo(
                     |u| controller.publish(task, u),
@@ -894,6 +935,26 @@ fn is_crash_code(code: i32) -> bool {
     code == 1 || (10..=13).contains(&code) || (70..=78).contains(&code)
 }
 
+/// 端口占用失败携带本轮查询到的进程；上层转入首页冲突确认，不把普通
+/// 外部占用误报成后端崩溃。
+#[derive(Debug)]
+pub(crate) struct StartupConflict {
+    pub(crate) conflicts: Vec<crate::process_conflict::ConflictProcess>,
+}
+impl std::fmt::Display for StartupConflict {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", t!("launcher.conflict_blocked"))
+    }
+}
+impl std::error::Error for StartupConflict {}
+
+pub(crate) fn with_conflict(
+    error: anyhow::Error,
+    conflicts: Vec<crate::process_conflict::ConflictProcess>,
+) -> anyhow::Error {
+    anyhow::Error::new(StartupConflict { conflicts }).context(error.to_string())
+}
+
 /// 从错误文本识别网络类错误，返回面向用户的可行动提示；非网络错误返回 None。
 ///
 /// 错误来源混杂：既有 i18n 中文（如 `network.deadline` = "网络请求超时"），
@@ -960,6 +1021,118 @@ pub(crate) fn is_local_page(app: &tauri::AppHandle, window: &WebviewWindow) -> b
     // 页面；不再限定路径形式（macOS WKWebView 可能对路径做规范化变体，
     // 曾导致本地页面被误判为非本地而拒绝 IPC）。
     same_local_origin(&url, &local)
+}
+
+fn conflict_port(controller: &Launcher) -> u16 {
+    controller.port
+}
+
+#[tauri::command]
+async fn launcher_conflicts(
+    window: WebviewWindow,
+    controller: State<'_, Arc<Launcher>>,
+) -> std::result::Result<Vec<crate::process_conflict::ConflictProcess>, String> {
+    authorize(&window, false)?;
+    let port = conflict_port(controller.inner());
+    let inner = controller.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let conflicts = crate::process_conflict::inspect(port).map_err(|error| format!("{error:#}"))?;
+        {
+            let mut model = inner.lock_model();
+            if !model.active && !model.exiting && !model.view.backend_running
+                && (!conflicts.is_empty() || model.view.conflict.is_some())
+            {
+                model.view.conflict = if conflicts.is_empty() { None } else { Some(conflicts.clone()) };
+                model.touch();
+            }
+        }
+        Ok::<_, String>(conflicts)
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+async fn launcher_kill_conflicts(
+    window: WebviewWindow,
+    controller: State<'_, Arc<Launcher>>,
+) -> std::result::Result<Vec<u32>, String> {
+    authorize(&window, true)?;
+    let Some(confirmed) = controller.snapshot().conflict else {
+        return Err(t!("launcher.conflict_confirm_required").to_string());
+    };
+    if confirmed.is_empty() {
+        return Ok(Vec::new());
+    }
+    {
+        let mut model = controller.lock_model();
+        if model.active || model.exiting || model.view.backend_running || model.view.conflict.is_none() {
+            return Err(t!("launcher.busy").to_string());
+        }
+        model.view.conflict = None;
+        model.view.error = None;
+        model.view.error_hint = None;
+        model.touch();
+    }
+    let conflicts = tauri::async_runtime::spawn_blocking(move || {
+        crate::process_conflict::terminate(&confirmed).map_err(|error| format!("{error:#}"))
+    })
+    .await
+    .map_err(|error| error.to_string())??;
+    controller.change(|m| {
+        m.view.phase = if m.view.backend_running { Phase::Running } else { Phase::Idle };
+        m.touch();
+    });
+    Ok(conflicts)
+}
+
+#[tauri::command]
+fn launcher_start_after_conflict(
+    window: WebviewWindow,
+    controller: State<'_, Arc<Launcher>>,
+) -> std::result::Result<(), String> {
+    authorize(&window, true)?;
+    {
+        let mut model = controller.lock_model();
+        if model.active || model.exiting || model.view.backend_running {
+            return Err(t!("launcher.busy").to_string());
+        }
+        model.view.error = None;
+        model.view.error_hint = None;
+        model.touch();
+    }
+    let port = conflict_port(controller.inner());
+    if crate::process_conflict::inspect(port)
+        .map_err(|error| format!("{error:#}"))?
+        .iter()
+        .any(|item| !item.allowed)
+    {
+        return Err(t!("launcher.kill_unsafe").to_string());
+    }
+    controller.change(|m| {
+        m.view.conflict = None;
+        m.view.error = None;
+        m.view.error_hint = None;
+        m.touch();
+    });
+    controller.start().map_err(|error| format!("{error:#}"))
+}
+
+fn run_conflict_check(controller: &Arc<Launcher>) {
+    let port = controller.port;
+    let controller = controller.clone();
+    std::thread::spawn(move || match crate::process_conflict::inspect(port) {
+        Ok(conflicts) if !conflicts.is_empty() => {
+            controller.change(|m| {
+                if !m.active && !m.exiting && !m.view.backend_running {
+                    m.view.conflict = Some(conflicts);
+                    m.touch();
+                }
+            });
+        }
+        Ok(_) => {}
+        Err(error) => warn!("Unable to inspect startup conflicts: {error:#}"),
+    });
 }
 
 // url::Origin treats custom schemes as opaque; compare explicit components so
@@ -1216,6 +1389,8 @@ fn launcher_back(
                 Phase::Idle
             };
             m.view.error = None;
+            m.view.error_hint = None;
+            m.view.conflict = None;
             m.view.progress = None;
             m.touch();
         }
@@ -1279,6 +1454,7 @@ pub(crate) fn run() -> Result<()> {
             launcher_restart,
             launcher_update_check, launcher_update_apply, launcher_open_webui, launcher_show_home,
             launcher_cancel_and_exit, launcher_cancel, launcher_back,
+            launcher_conflicts, launcher_kill_conflicts, launcher_start_after_conflict,
             crate::save_as, crate::download_today_gui_log, crate::download_today_launcher_log, crate::retry_backend_connection,
             crate::download_log_archive, crate::prompt_log_archive_path,
             crate::settings::settings_get, crate::settings::settings_set,
@@ -1316,6 +1492,9 @@ pub(crate) fn run() -> Result<()> {
                 if let Some(window) = app.get_webview_window("launcher") { window.set_title("ALAS++ Debug")?; }
                 show_launcher_home(app.handle())?;
             } else { controller.check(auto_start)?; }
+            if !preview_deploy {
+                run_conflict_check(&controller);
+            }
             let ctrl_controller = controller.clone();
             ctrlc::set_handler(move || { let _ = ctrl_controller.exit(); })?;
             Ok(())

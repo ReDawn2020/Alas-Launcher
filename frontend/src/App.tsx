@@ -24,7 +24,7 @@ import {
 } from "@fluentui/react-icons";
 import { command, getContext, native, SETTINGS_CHANGED_EVENT, subscribe, type SettingsChangedDetail } from "./bridge";
 import { translator, type Key } from "./i18n";
-import { acceptSnapshot, busy, displayPhase, type Context, type LauncherSettings, type Snapshot } from "./types";
+import { acceptSnapshot, busy, displayPhase, type ConflictProcess, type Context, type LauncherSettings, type Snapshot } from "./types";
 
 // 启动阶段在取消按钮上方轮播的小贴士，第一条是双击取消说明。
 const TIP_KEYS: Key[] = Array.from({ length: 2 }, (_, index) => `tip_${index}` as Key);
@@ -60,6 +60,8 @@ export function App({ defaultAccentColor = "#4cc2ff" }: { defaultAccentColor?: s
   const [tipIndex, setTipIndex] = useState(0);
   const [errorDialogOpen, setErrorDialogOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [conflicts, setConflicts] = useState<ConflictProcess[] | null>(null);
+  const [killConfirmOpen, setKillConfirmOpen] = useState(false);
   const video = useRef<HTMLVideoElement>(null);
   const [localeOverride, setLocaleOverride] = useState<string | null>(null);
   const [reducedMotion, setReducedMotion] = useState(false);
@@ -294,6 +296,28 @@ export function App({ defaultAccentColor = "#4cc2ff" }: { defaultAccentColor?: s
   useEffect(() => {
     if (shownError) setErrorDialogOpen(true);
   }, [shownError]);
+  const killConflicts = async () => {
+    if (pending || !conflicts?.length) return;
+    setPending(true);
+    setActionError("");
+    try {
+      await command<number[]>("launcher_kill_conflicts");
+      setKillConfirmOpen(false);
+      setConflicts(null);
+      await command("launcher_start_after_conflict");
+    } catch (error) {
+      setActionError(String(error));
+      setKillConfirmOpen(false);
+      try {
+        const current = await command<ConflictProcess[]>("launcher_conflicts");
+        if (current.length) setConflicts(current);
+      } catch {
+        setConflicts(null);
+      }
+    } finally {
+      setPending(false);
+    }
+  };
   // 弹窗标题优先按分类错误码（deploy ErrorCodes 10-13 / gui EXIT_* 70-76），
   // 无码时回退按操作类型，再回退通用文案。
   const errorCodeTitles: Record<number, Parameters<typeof t>[0]> = {
@@ -609,6 +633,35 @@ export function App({ defaultAccentColor = "#4cc2ff" }: { defaultAccentColor?: s
                 : "launcher_cancel_and_exit",
             )
           }
+        />
+      )}
+      {conflicts && conflicts.length > 0 && !killConfirmOpen && (
+        <Confirm
+          title={t("conflict_title")}
+          body={`${t("conflict_body")}\n\n${conflicts
+            .map((item) => `PID ${item.pid} · ${item.name} — ${item.reason}${item.allowed ? "" : ` · ${t("conflict_blocked")}`}`)
+            .join("\n")}`}
+          confirm={t("conflict_kill")}
+          cancel={t("cancel")}
+          pending={pending}
+          onCancel={() => setConflicts(null)}
+          onConfirm={() => {
+            if (conflicts.some((item) => !item.allowed)) {
+              setActionError(t("conflict_blocked"));
+              setConflicts(null);
+            } else setKillConfirmOpen(true);
+          }}
+        />
+      )}
+      {killConfirmOpen && conflicts && conflicts.length > 0 && (
+        <Confirm
+          title={t("conflict_confirm_title")}
+          body={t("conflict_confirm_body")}
+          confirm={t("conflict_kill_confirm")}
+          cancel={t("cancel")}
+          pending={pending}
+          onCancel={() => setKillConfirmOpen(false)}
+          onConfirm={() => void killConflicts()}
         />
       )}
       {shownError && errorDialogOpen && (

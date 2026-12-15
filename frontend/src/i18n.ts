@@ -156,6 +156,17 @@ const keys = [
   "scheduler_stop_all",
   "scheduler_running",
   "scheduler_stopped",
+  "conflict_title",
+  "conflict_body",
+  "conflict_blocked",
+  "conflict_kill",
+  "conflict_confirm_title",
+  "conflict_confirm_body",
+  "conflict_kill_confirm",
+  "conflict_confirm_required",
+  "conflict_reason_port",
+  "kill_changed",
+  "kill_unsafe",
 ] as const;
 export type Key = (typeof keys)[number];
 export function translator(locale: string) {

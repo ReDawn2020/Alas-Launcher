@@ -13,6 +13,8 @@ const CONTROL: &[&str] = &[
     "launcher_cancel_and_exit",
     "launcher_cancel",
     "launcher_back",
+    "launcher_kill_conflicts",
+    "launcher_start_after_conflict",
     "settings_set",
     "pick_background_file",
     "download_log_archive",
@@ -23,6 +25,7 @@ const READ: &[&str] = &[
     "launcher_snapshot",
     "launcher_show_home",
     "settings_get",
+    "launcher_conflicts",
 ];
 const BRIDGE: &[&str] = &[
     "save_as",

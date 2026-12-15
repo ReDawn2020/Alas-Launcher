@@ -424,7 +424,14 @@ fn kill_processes_using_port_for_install(port: u16, cancel: &AtomicBool, data: &
             && crate::environment_cleanup::runtime_process(&process.name().to_string_lossy())
             && crate::runtime_ownership::inventory().is_ok_and(|fresh| session.owner_exited(&fresh)));
     }
-    wait_for_port_release(port, cancel)
+    wait_for_port_release(port, cancel).map_err(|error| {
+        if let Ok(conflicts) = crate::process_conflict::inspect(port) {
+            if !conflicts.is_empty() {
+                return crate::launcher::with_conflict(anyhow!("{error:#}"), conflicts);
+            }
+        }
+        error
+    })
 }
 
 fn port_in_use(port: u16, pid: u32) -> anyhow::Error {

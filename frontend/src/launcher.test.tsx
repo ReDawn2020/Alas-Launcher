@@ -38,6 +38,7 @@ const ready = (): Snapshot => ({
   crash: null,
   connection_error: null,
   message: null,
+  conflict: null,
   can_start: true,
   can_deploy: false,
   can_repair: true,
@@ -670,6 +671,20 @@ describe("launcher actions", () => {
     expect(screen.getByRole("button", { name: /Repair environment/ })).toHaveProperty("disabled", true);
     fireEvent.click(screen.getByRole("button", { name: /Stop service/ }));
     expect(bridge.command).toHaveBeenCalledWith("launcher_stop");
+  });
+  it("shows conflicting processes and requires explicit confirmation before terminating them", async () => {
+    await mount();
+    await send({
+      phase: "error",
+      operation: "start",
+      conflict: [{ pid: 4321, name: "python.exe", reason: "listening", allowed: true }],
+    });
+    expect(await screen.findByText(/PID 4321/)).toBeTruthy();
+    expect(bridge.command).not.toHaveBeenCalledWith("launcher_kill_conflicts");
+    fireEvent.click(screen.getByRole("button", { name: "Confirm termination" }));
+    fireEvent.click(screen.getByRole("button", { name: "Terminate and start" }));
+    await waitFor(() => expect(bridge.command).toHaveBeenCalledWith("launcher_kill_conflicts"));
+    expect(bridge.command).toHaveBeenCalledWith("launcher_start_after_conflict");
   });
   it("cancels a running task by clicking the launch button twice", async () => {
     await mount();

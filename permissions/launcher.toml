@@ -12,12 +12,13 @@ commands.allow = [
   "launcher_update_check", "launcher_update_apply",
   "launcher_cancel_and_exit", "launcher_cancel", "launcher_back", "settings_set",
   "pick_background_file", "download_log_archive", "prompt_log_archive_path",
+  "launcher_conflicts", "launcher_kill_conflicts", "launcher_start_after_conflict",
 ]
 
 [[permission]]
 identifier = "allow-launcher-read"
 description = "Read launcher state and settings and return home from local React pages."
-commands.allow = ["launcher_context", "launcher_snapshot", "launcher_show_home", "settings_get"]
+commands.allow = ["launcher_context", "launcher_snapshot", "launcher_show_home", "settings_get", "launcher_conflicts"]
 
 [[permission]]
 identifier = "allow-backend-retry"

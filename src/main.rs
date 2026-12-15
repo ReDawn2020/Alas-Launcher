@@ -40,6 +40,8 @@ mod notify;
 mod power;
 /// 统一的启动进度状态、快照与推送节奏。
 mod progress;
+/// 启动冲突：占用进程查询与用户确认后的强制终止。
+mod process_conflict;
 /// 启动器行为设置：SQLite 存储、Tauri 命令与开机自启副作用。
 mod settings;
 mod sources;

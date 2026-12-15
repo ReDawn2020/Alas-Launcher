@@ -37,6 +37,7 @@ let simulated: Snapshot = {
   crash: null,
   connection_error: null,
   message: null,
+  conflict: null,
   can_start: true,
   can_deploy: false,
   can_repair: true,
@@ -189,9 +190,15 @@ export async function command<T = void>(
       can_stop: false,
       error: null,
       progress: null,
+      conflict: null,
     };
-  previewListener?.({ ...simulated, sequence: ++simulated.sequence });
-  return undefined as T;
+  if (name === "launcher_start_after_conflict") simulated = { ...simulated, phase: "idle", conflict: null, error: null };
+  if (name === "launcher_conflicts") return (simulated.conflict ?? []) as T;
+  if (name === "launcher_kill_conflicts") {
+    simulated = { ...simulated, conflict: null, error: null };
+  }
+    previewListener?.({ ...simulated, sequence: ++simulated.sequence });
+    return undefined as T;
 }
 export async function subscribe(
   callback: (s: Snapshot) => void,
