@@ -154,7 +154,7 @@ fn read_process_identity(pid: u32) -> Option<ProcessIdentity> {
         return None;
     }
     #[cfg(windows)]
-    let created = windows_process_created(pid)?;
+    let created = windows_process_created(pid);
     Some(ProcessIdentity {
         pid,
         name: process.name().to_string_lossy().into_owned(),
