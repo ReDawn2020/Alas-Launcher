@@ -475,36 +475,13 @@ impl Launcher {
             model.view.deployment_required = deployment_required;
             model.touch();
         });
-        if self.snapshot().can_start {
-            match crate::process_conflict::inspect(self.port) {
-                Ok(conflicts) if !conflicts.is_empty() => {
-                    self.change(|model| {
-                        model.view.error = Some(t!("launcher.conflict_title").to_string());
-                        model.view.error_hint = Some(t!("launcher.conflict_body").to_string());
-                        model.view.conflict = Some(conflicts);
-                        model.view.phase = Phase::Error;
-                        model.touch();
-                    });
-                    let _ = show_launcher_home(&self.app);
-                    return Ok(());
-                }
-                Ok(_) => {}
-                Err(error) => {
-                    warn!("Unable to inspect startup conflicts: {error:#}");
-                }
-            }
-        }
         let (task, cancel) = self.begin(Operation::Start)?;
         let controller = self.clone();
         thread::spawn(move || {
             let result = (|| {
-                let conflicts = crate::process_conflict::inspect(controller.port)
-                    .unwrap_or_else(|error| {
-                        warn!("Unable to inspect startup conflicts: {error:#}");
-                        Vec::new()
-                    });
-                if !conflicts.is_empty() {
-                    return Err(with_conflict(anyhow::anyhow!("{}", t!("launcher.conflict_blocked")), conflicts));
+                if let Err(error) = crate::process_conflict::terminate_port_owners(controller.port, &cancel) {
+                    warn!(port = controller.port, "Automatic cleanup of startup port owner failed: {error:#}");
+                    return Err(error);
                 }
                 crate::backend::wait_for_previous_cleanup(&cancel)?;
                 let environment = setup_azurpilot_repo(
@@ -1118,23 +1095,6 @@ fn launcher_start_after_conflict(
     controller.start().map_err(|error| format!("{error:#}"))
 }
 
-fn run_conflict_check(controller: &Arc<Launcher>) {
-    let port = controller.port;
-    let controller = controller.clone();
-    std::thread::spawn(move || match crate::process_conflict::inspect(port) {
-        Ok(conflicts) if !conflicts.is_empty() => {
-            controller.change(|m| {
-                if !m.active && !m.exiting && !m.view.backend_running {
-                    m.view.conflict = Some(conflicts);
-                    m.touch();
-                }
-            });
-        }
-        Ok(_) => {}
-        Err(error) => warn!("Unable to inspect startup conflicts: {error:#}"),
-    });
-}
-
 // url::Origin treats custom schemes as opaque; compare explicit components so
 // tauri://localhost also authorizes correctly on macOS and Linux.
 fn same_local_origin(url: &tauri::Url, local: &tauri::Url) -> bool {
@@ -1492,9 +1452,6 @@ pub(crate) fn run() -> Result<()> {
                 if let Some(window) = app.get_webview_window("launcher") { window.set_title("ALAS++ Debug")?; }
                 show_launcher_home(app.handle())?;
             } else { controller.check(auto_start)?; }
-            if !preview_deploy {
-                run_conflict_check(&controller);
-            }
             let ctrl_controller = controller.clone();
             ctrlc::set_handler(move || { let _ = ctrl_controller.exit(); })?;
             Ok(())

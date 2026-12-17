@@ -38,7 +38,7 @@ cargo check            # 仅检查编译
 - `src/updater.rs`：检查更新、用户显式更新、mTLS/摘要校验、平台替换与参数恢复。
 - `src/http_client.rs`：Rust 联网统一传输；HTTP/3 优先，回退 TCP 时使用 TLS 记录分片规避 SNI 识别，不兼容则回退普通 TLS；清单也可回退 TCP，见 `docs/network-transport.md`。禁止恢复旧清单域名回退。
 - `src/windows.rs`：窗口恢复、React 连接错误路由、保留的 WebUI 标题栏注入。
-- `src/main.rs`：模块入口、日志、信任登录、时间炸弹及通用窗口/文件命令。
+- `src/main.rs`：模块入口、日志、信任登录、时间炸弹及通用窗口/文件命令；启动前会自动核对并清理 WebUI 端口占用进程（系统关键进程除外）。
 - `src/tray_menu.rs`：Windows Fluent 自绘托盘菜单、macOS 原生菜单，始终提供首页、显示/隐藏、退出；动作共用 `handle_tray_menu_action`，后端运行时保留实例与调度器控制。自绘窗口预建隐藏并等待就绪握手，按同一缓存快照定尺寸与渲染，失焦/Esc 收起。
 - `src/components.rs`：数据目录（便携模式下 exe 相邻 `.alas`）下 git/adb 二进制组件的按需下载、ZIP 校验、事务提交/恢复，以及 deploy 引导脚本/模板的仓库 raw 直连下载（跟随 master，按系统选模板，`config/` 下 json 一律不碰）。
 - `src/setup.rs`：内嵌 uv 引导、Python 3.14.x 安装与可重定位 `.venv`、deploy 脚本驱动的 git 拉取/前端构建/uv sync（多镜像回退）、配置迁移与用户主动环境修复。

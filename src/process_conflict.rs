@@ -1,17 +1,18 @@
-//! WebUI 端口占用进程的查询与用户确认后的安全终止。
+//! WebUI 端口占用进程的查询与启动前回收。
 //!
-//! 只处理当前 WebUI 端口监听者。自动启动仍沿用
-//! `backend::kill_processes_using_port` 的严格归属规则；这里不扫描无关进程。
+//! 只处理当前 WebUI 端口监听者；不扫描无关进程。
 use crate::window_util::CreateNoWindow;
 use anyhow::{anyhow, bail, Result};
 use serde::Serialize;
 use std::collections::BTreeSet;
-use std::ffi::OsString;
-use std::path::Path;
 use std::process::Command;
 use tracing::{info, warn};
 
-const RUNTIME_CLI: &[&str] = &["python", "pythonw", "pypy"];
+const PROTECTED_PROCESS_NAMES: &[&str] = &[
+    "system", "system idle process", "registry", "smss.exe", "csrss.exe",
+    "wininit.exe", "services.exe", "lsass.exe", "winlogon.exe", "svchost.exe",
+    "taskhostw.exe", "dllhost.exe",
+];
 #[derive(Clone, Debug, Serialize)]
 pub(crate) struct ConflictProcess {
     pub pid: u32,
@@ -35,9 +36,6 @@ struct ProcessIdentity {
     start: u64,
     #[cfg(windows)]
     created: Option<u64>,
-    environ: Vec<OsString>,
-    cmd: Vec<OsString>,
-    cwd: Option<std::path::PathBuf>,
 }
 
 /// 查询占用 WebUI 端口的本机监听者。查询失败时返回 Err，调用方不得因此
@@ -51,9 +49,7 @@ pub(crate) fn inspect(port: u16) -> Result<Vec<ConflictProcess>> {
         let Some(process) = read_process_identity(pid) else {
             continue;
         };
-        let allowed = crate::environment_cleanup::runtime_process(&process.name)
-            || is_runtime_cli(&process)
-            || owned_runtime(&process);
+        let allowed = process.pid > 4 && !is_protected_listener(&process);
         candidates.push(Candidate {
             pid,
             name: process.name.clone(),
@@ -76,30 +72,48 @@ pub(crate) fn inspect(port: u16) -> Result<Vec<ConflictProcess>> {
         .collect())
 }
 
-/// 仅凭完整会话环境及运行时类型判断终止资格；不会使用进程名相似度猜测。
-fn owned_runtime(process: &ProcessIdentity) -> bool {
-    if !(crate::environment_cleanup::runtime_process(&process.name) || is_runtime_cli(process)) {
-        return false;
+/// 自动回收恰好占用启动器 WebUI TCP 端口的进程。用户明确要求启动时直接清理，
+/// 因此不再要求 GUI 二次确认；仍重新核对端口归属、PID 创建时间，并拒绝系统关键进程。
+pub(crate) fn terminate_port_owners(port: u16, cancel: &std::sync::atomic::AtomicBool) -> Result<Vec<u32>> {
+    let mut terminated = Vec::new();
+    for pid in pids_using_tcp_port(port)? {
+        crate::launcher::ensure_not_cancelled(cancel)?;
+        if pid == 0 || pid == std::process::id() || pid <= 4 {
+            bail!(rust_i18n::t!("launcher.kill_unsafe").to_string());
+        }
+        let Some(process) = read_process_identity(pid) else {
+            bail!(rust_i18n::t!("launcher.kill_unsafe").to_string());
+        };
+        if is_protected_listener(&process) {
+            bail!(rust_i18n::t!("launcher.kill_unsafe").to_string());
+        }
+        if !pids_using_tcp_port(port)?.contains(&pid) {
+            continue;
+        }
+        if terminate_identity(&process)? {
+            terminated.push(pid);
+        }
     }
-    let pid = crate::runtime_ownership::value(&process.environ, "AP_LAUNCHER_PID")
-        .and_then(std::ffi::OsStr::to_str)
-        .and_then(|value| value.parse::<u32>().ok());
-    let alias = crate::runtime_ownership::value(&process.environ, "ALAS_LAUNCHER_PID")
-        .and_then(std::ffi::OsStr::to_str)
-        .and_then(|value| value.parse::<u32>().ok());
-    matches!((pid, alias), (Some(left), Some(right)) if left == right)
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        crate::launcher::ensure_not_cancelled(cancel)?;
+        let remaining = pids_using_tcp_port(port)?;
+        if remaining.is_empty() {
+            info!(port, terminated = ?terminated, "Automatically terminated startup port owners");
+            return Ok(terminated);
+        }
+        if std::time::Instant::now() >= deadline {
+            bail!("port {port} is still occupied by process(es): {remaining:?}");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
 }
 
-fn is_runtime_cli(process: &ProcessIdentity) -> bool {
-    process
-        .cmd
-        .first()
-        .and_then(|argument| Path::new(argument).file_name())
-        .and_then(|name| name.to_str())
-        .is_some_and(|name| {
-            let lower = name.to_ascii_lowercase();
-            RUNTIME_CLI.iter().any(|cli| lower == *cli || lower == format!("{cli}.exe"))
-        })
+fn is_protected_listener(process: &ProcessIdentity) -> bool {
+    process.pid <= 4
+        || PROTECTED_PROCESS_NAMES
+            .iter()
+            .any(|name| process.name.eq_ignore_ascii_case(name))
 }
 
 /// 对已确认的冲突进程重新核对身份后终止。已自行退出的 PID 忽略。
@@ -130,36 +144,7 @@ pub(crate) fn terminate(confirmed: &[ConflictProcess]) -> Result<Vec<u32>> {
 }
 
 fn allowed_now(process: &ProcessIdentity) -> bool {
-    let runtime = crate::environment_cleanup::runtime_process(&process.name)
-        || is_runtime_cli(process);
-    let owned = owned_runtime(process);
-    let cwd_ok = process
-        .cwd
-        .as_deref()
-        .is_some_and(|cwd| cwd.join("gui.py").is_file());
-    let mut cli = false;
-    let mut has_port = false;
-    let mut has_gui = false;
-    for arg in process.cmd.iter().take(4) {
-        let Some(text) = arg.to_str() else { continue };
-        if text == "--port" {
-            has_port = true;
-        }
-        let Some(name) = Path::new(text).file_name().and_then(|name| name.to_str()) else { continue };
-        let lower = name.to_ascii_lowercase();
-        if lower == "gui.py" {
-            has_gui = true;
-            cli = true;
-        } else if lower.ends_with(".py")
-            || RUNTIME_CLI
-                .iter()
-                .any(|cli| lower == *cli || lower == format!("{cli}.exe"))
-        {
-            cli = true;
-        }
-    }
-    let external_listener = cwd_ok && has_gui && cli && has_port;
-    runtime && (owned || external_listener)
+    !is_protected_listener(process)
 }
 
 fn read_process_identity(pid: u32) -> Option<ProcessIdentity> {
@@ -169,16 +154,13 @@ fn read_process_identity(pid: u32) -> Option<ProcessIdentity> {
         return None;
     }
     #[cfg(windows)]
-    let created = windows_process_created(pid);
+    let created = windows_process_created(pid)?;
     Some(ProcessIdentity {
         pid,
         name: process.name().to_string_lossy().into_owned(),
         start: process.start_time(),
         #[cfg(windows)]
         created,
-        environ: process.environ().to_vec(),
-        cmd: process.cmd().to_vec(),
-        cwd: process.cwd().map(Path::to_path_buf),
     })
 }
 
@@ -323,21 +305,19 @@ mod tests {
     }
 
     #[test]
-    fn only_runtime_with_complete_dual_markers_is_owned() {
-        let runtime = ProcessIdentity {
-            pid: 1,
-            name: "python.exe".into(),
+    fn automatic_cleanup_allows_port_owners_but_protects_windows_core_processes() {
+        let user_process = ProcessIdentity {
+            pid: 42,
+            name: "SomeService.exe".into(),
             start: 1,
             #[cfg(windows)]
             created: None,
-            environ: vec![OsString::from("AP_LAUNCHER_PID=7"), OsString::from("ALAS_LAUNCHER_PID=7")],
-            cmd: vec![],
-            cwd: None,
         };
-        assert!(owned_runtime(&runtime));
-        let native = ProcessIdentity { name: "notepad.exe".into(), ..runtime.clone() };
-        assert!(!owned_runtime(&native));
-        let partial = ProcessIdentity { environ: vec![OsString::from("ALAS_LAUNCHER_PID=7")], ..runtime };
-        assert!(!owned_runtime(&partial));
+        assert!(allowed_now(&user_process));
+        let protected = ProcessIdentity {
+            name: "services.exe".into(),
+            ..user_process
+        };
+        assert!(!allowed_now(&protected));
     }
 }
