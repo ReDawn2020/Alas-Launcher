@@ -89,6 +89,7 @@ const keys = [
   "settings_background_video_paused",
   "settings_disable_background_video",
   "settings_audio",
+  "settings_system_notifications",
   "settings_select_file",
   "settings_clear",
   "settings_reset",

@@ -133,6 +133,12 @@ pub(crate) fn handle_tray_menu_action(app: &tauri::AppHandle, id: &str) {
 
 /// 调度器操作失败时用原生通知反馈；菜单点完即收起，无处显示行内错误。
 fn notify_failure(app: &tauri::AppHandle, error: &str) {
+    if app
+        .try_state::<Arc<crate::settings::Store>>()
+        .is_some_and(|store| !store.get().system_notifications)
+    {
+        return;
+    }
     use tauri_plugin_notification::NotificationExt;
     let message = t!("tray.scheduler_failed", error = error).to_string();
     if let Err(failure) = app

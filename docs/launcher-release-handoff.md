@@ -14,7 +14,7 @@
 | 更新清单（main 分支） | `http://47.100.100.150:3000/ReDawn/alas-launcher/raw/branch/main/win-x64.json` |
 | Release 下载地址模板 | `http://47.100.100.150:3000/ReDawn/alas-launcher/releases/download/v<版本>/ALASLauncher.exe` |
 
-本机旧 exe 备份：`C:\ALAS++\ALASLauncher.exe.bak-3.1.4-redawn.16`、`...bak-3.1.4-redawn.17`。
+本机旧 exe 备份：`C:\ALAS++\ALASLauncher.exe.bak-0.1.0-RedawnUI`（可回退到 `0.1.0-RedawnUI`）。
 
 ## 2. 构建前置（都在本机）
 
@@ -50,7 +50,7 @@ cargo build --locked --release --features custom-protocol
   把 `Cargo.lock` 里的 `name = "azurpilot"` 那段 version 同步即可（或先 `cargo metadata --format-version 1` 一次）。
 - 已修过的坑：`src/process_conflict.rs` 的 `read_process_identity()` 里 `windows_process_created(pid)?` 会在
   Windows 报 E0308（`created` 字段是 `Option<u64>`）；已改回 `let created = windows_process_created(pid);`，不要再加回 `?`。
-- 验证（2026-12-17 已通过）：`npm --prefix frontend test`（60/60）、`cargo test --locked --all-targets --features custom-protocol`。
+- 验证（2026-12-21 发布 `0.1.0-RedawnUI.1`）：`npm --prefix frontend test`（60/60）、Rust 设置测试（10/10）、自更新版本比较测试（1/1）；历史上 2026-12-17 已通过 `cargo test --locked --all-targets --features custom-protocol`。
   本机 Python 3.9 跑 `tests/python` 会因缺 `tomllib` 等报失败，是环境问题，与改动无关。
 - 产物：`target\release\ALASLauncher.exe`。
 
@@ -95,9 +95,9 @@ cargo build --locked --release --features custom-protocol
 6. 需要时把本机 `C:\ALAS++\ALASLauncher.exe` 换成新 exe（先备份成 `.bak-<旧版本>`）。
 7. 可参考 `tools/publish-launcher-update.ps1`（它只做发布+验收，不改版本号；受旧路径/旧编号影响的地方以本文件为准）。
 
-## 6. 当前线上状态（2026-12-17 交接）
+## 6. 当前线上状态（2026-12-21 更新）
 
 - Gitea `ReDawn/alas-launcher` 的旧 Release/tag（v3.1.4-redawn.1 ~ .17，共 16 个）**已全部删除**。
-- 仅剩 1 个 Release/tag：`v0.1.0-RedawnUI`，附件 `ALASLauncher.exe` 24,431,104 字节。
-- `win-x64.json`：`version = 0.1.0-RedawnUI`，`sha256 = 127bbc3819acf8f9957c07f0ea0197bfcd3759e972a0797749544b15861a381e`。
-- 本机 `C:\ALAS++\ALASLauncher.exe` 已换成 0.1.0-RedawnUI（内嵌更新源）；旧版备份在 `C:\ALAS++\ALASLauncher.exe.bak-3.1.4-redawn.16` / `.17`。
+- 当前 Release/tag：`v0.1.0-RedawnUI`（id 79）和 `v0.1.0-RedawnUI.1`（id 80）；最新附件 `ALASLauncher.exe` 24,431,616 字节。
+- `win-x64.json`：`version = 0.1.0-RedawnUI.1`，`sha256 = cc8677c775b4ebb246b8b72857e8d08607ced6755b09144915213c23018ed588`。
+- 本机 `C:\ALAS++\ALASLauncher.exe` 已换成 `0.1.0-RedawnUI.1`（内嵌更新源）；旧版备份在 `C:\ALAS++\ALASLauncher.exe.bak-0.1.0-RedawnUI`。

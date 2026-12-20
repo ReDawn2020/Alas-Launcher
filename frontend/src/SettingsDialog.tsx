@@ -147,6 +147,7 @@ export function SettingsDialog({
   reducedMotionLabel,
   disableBackgroundVideoLabel,
   audioEnabledLabel,
+  systemNotificationsLabel,
   preventSleepLabel,
   closeLabel,
   unsupportedLabel,
@@ -214,6 +215,7 @@ export function SettingsDialog({
   reducedMotionLabel: string;
   disableBackgroundVideoLabel: string;
   audioEnabledLabel: string;
+  systemNotificationsLabel: string;
   preventSleepLabel: string;
   closeLabel: string;
   unsupportedLabel: string;
@@ -676,6 +678,11 @@ export function SettingsDialog({
                   <Switch aria-label={audioEnabledLabel} disabled={saving}
                     checked={settings.audioEnabled}
                     onChange={(_e, data) => void update({ audioEnabled: data.checked })} />
+                </SettingCard>
+                <SettingCard icon={Window16Regular} title={systemNotificationsLabel}>
+                  <Switch aria-label={systemNotificationsLabel} disabled={saving}
+                    checked={settings.systemNotifications}
+                    onChange={(_e, data) => void update({ systemNotifications: data.checked })} />
                 </SettingCard>
                 <SettingCard icon={VideoProhibited16Regular} title={disableBackgroundVideoLabel}>
                   <Switch aria-label={disableBackgroundVideoLabel} disabled={saving}

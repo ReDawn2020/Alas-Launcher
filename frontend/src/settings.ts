@@ -11,6 +11,7 @@ export function resolveSettings(value?: Partial<LauncherSettings> | null): Launc
     disableBackgroundVideo: value?.disableBackgroundVideo ?? false,
     preventSleep: value?.preventSleep ?? false,
     audioEnabled: value?.audioEnabled ?? false,
+    systemNotifications: value?.systemNotifications ?? true,
     language: value?.language ?? null,
     accentColor: value?.accentColor ?? null,
     customBackgroundImage: value?.customBackgroundImage ?? null,

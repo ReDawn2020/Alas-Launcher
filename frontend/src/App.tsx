@@ -733,6 +733,7 @@ export function App({ defaultAccentColor = "#4cc2ff" }: { defaultAccentColor?: s
               : undefined}
           disableBackgroundVideoLabel={t("settings_disable_background_video")}
           audioEnabledLabel={t("settings_audio")}
+          systemNotificationsLabel={t("settings_system_notifications")}
           onCustomBackgroundVideoChange={(path) => {
             // 显式重选可重试先前失败的解码；普通设置保存不刷新视频。
             setCustomBackgroundVideo((current) => ({

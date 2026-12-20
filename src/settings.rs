@@ -6,7 +6,7 @@ use std::{io::{Read, Write}, path::{Path, PathBuf}, sync::{Arc, Mutex}};
 use tauri_plugin_dialog::DialogExt;
 use tracing::{info, warn};
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Settings {
     pub launch_on_startup: bool,
@@ -19,12 +19,38 @@ pub struct Settings {
     pub prevent_sleep: bool,
     /// 播放背景视频自带的音轨，默认静音。
     pub audio_enabled: bool,
+    /// 是否显示启动器系统通知；兼容旧设置时默认开启。
+    #[serde(default = "default_true")]
+    pub system_notifications: bool,
     pub language: Option<String>,
     pub accent_color: Option<String>,
     pub custom_background_image: Option<String>,
     pub custom_background_video: Option<String>,
     #[serde(flatten)]
     pub sources: crate::sources::Preferences,
+}
+
+fn default_true() -> bool { true }
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            launch_on_startup: false,
+            auto_start_service: false,
+            build_frontend: false,
+            keep_webview_on_tray: false,
+            reduced_motion: false,
+            disable_background_video: false,
+            prevent_sleep: false,
+            audio_enabled: false,
+            system_notifications: true,
+            language: None,
+            accent_color: None,
+            custom_background_image: None,
+            custom_background_video: None,
+            sources: crate::sources::Preferences::default(),
+        }
+    }
 }
 
 pub struct Store { connection: Mutex<rusqlite::Connection> }
@@ -74,6 +100,11 @@ impl Store {
             disable_background_video: boolean("disableBackgroundVideo"),
             prevent_sleep: boolean("preventSleep"),
             audio_enabled: boolean("audioEnabled"),
+            system_notifications: raw("systemNotifications").map(|value| match value {
+                rusqlite::types::Value::Integer(value) => value != 0,
+                rusqlite::types::Value::Text(value) => value == "1",
+                _ => false,
+            }).unwrap_or(true),
             language: text("language"),
             accent_color: text("accentColor"),
             custom_background_image: text("customBackgroundImage"),
@@ -104,6 +135,7 @@ impl Store {
             ("disableBackgroundVideo", settings.disable_background_video),
             ("preventSleep", settings.prevent_sleep),
             ("audioEnabled", settings.audio_enabled),
+            ("systemNotifications", settings.system_notifications),
         ] { upsert(key, if value { "1" } else { "0" })?; }
         for (key, value) in [
             ("language", settings.language.as_deref()),
@@ -287,6 +319,7 @@ mod tests {
             assert!(!settings.build_frontend);
             assert!(!settings.audio_enabled);
             assert!(!settings.disable_background_video);
+            assert!(settings.system_notifications);
             assert!(settings.custom_background_video.is_none());
         }
     }
@@ -302,6 +335,7 @@ mod tests {
         settings.reduced_motion = true;
         settings.prevent_sleep = true;
         settings.audio_enabled = true;
+        settings.system_notifications = true;
         settings.disable_background_video = true;
         settings.accent_color = Some("#aabbcc".into());
         settings.custom_background_image = Some("picture.png".into());
@@ -320,6 +354,7 @@ mod tests {
             assert_eq!(value["audioEnabled"], true);
             assert_eq!(value["buildFrontend"], true);
             assert_eq!(value["disableBackgroundVideo"], true);
+            assert_eq!(value["systemNotifications"], true);
             assert_eq!(value["customBackgroundVideo"], "video.webm");
             for key in ["updateChannel", "updateSource", "mirrorChyanCdk", "skipUpdate"] {
                 assert!(value.get(key).is_none());
@@ -329,10 +364,19 @@ mod tests {
         settings.sources.use_proxy = false;
         settings.build_frontend = false;
         settings.audio_enabled = false;
+        settings.system_notifications = false;
         settings.disable_background_video = false;
         settings.custom_background_video = None;
         store.set(&settings).unwrap();
         assert_eq!(serde_json::to_value(store.get()).unwrap(), serde_json::to_value(settings).unwrap());
+    }
+
+    #[test]
+    fn missing_system_notifications_key_defaults_to_enabled() {
+        let store = Store::in_memory();
+        assert!(store.get().system_notifications);
+        let settings: Settings = serde_json::from_value(serde_json::json!({})).unwrap();
+        assert!(settings.system_notifications);
     }
 
     #[test]

@@ -16,6 +16,7 @@ use anyhow::Result;
 use notify_rust::{Hint, Notification};
 use rust_i18n::t;
 use serde::Deserialize;
+use tauri::Manager;
 #[cfg(all(not(windows), not(target_os = "linux")))]
 use tauri_plugin_notification::NotificationExt;
 use tracing::warn;
@@ -97,6 +98,12 @@ pub fn display(
     data: serde_json::Value,
     on_click: &NotificationClickHandler,
 ) -> Result<()> {
+    if app
+        .try_state::<Arc<crate::settings::Store>>()
+        .is_some_and(|store| !store.get().system_notifications)
+    {
+        return Ok(());
+    }
     let payload = serde_json::from_value::<NotifyPayload>(data)?;
     show_notification(app, payload, on_click);
     Ok(())

@@ -377,6 +377,7 @@ launcher:
   settings_custom_background_video: "Custom background video"
   settings_disable_background_video: "Disable background video"
   settings_audio: "Play background music"
+  settings_system_notifications: "System notifications"
   settings_background_video_failed: "Custom video could not be played; using the built-in background."
   settings_background_video_paused: "Background video is paused because reduced motion is enabled."
   settings_select_file: "Choose file"

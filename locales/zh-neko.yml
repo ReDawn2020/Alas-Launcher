@@ -374,6 +374,7 @@ launcher:
   settings_custom_background_video: "自定义猫窝背景视频喵"
   settings_disable_background_video: "关闭背景视频喵"
   settings_audio: "播放背景音乐喵"
+  settings_system_notifications: "系统通知喵"
   settings_background_video_failed: "自定义视频播不了，先用内置背景喵。"
   settings_background_video_paused: "减弱动态效果开启啦，背景视频先休息喵。"
   settings_select_file: "选择文件喵"
