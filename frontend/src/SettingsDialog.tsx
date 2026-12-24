@@ -155,6 +155,7 @@ export function SettingsDialog({
   proxyLabel,
   proxyPlaceholder,
   sourceLabels,
+  language,
   onLanguageChange,
   onReducedMotionChange,
   onAudioChange,
@@ -223,6 +224,7 @@ export function SettingsDialog({
   proxyLabel: string;
   proxyPlaceholder: string;
   sourceLabels: Record<SourceLabel, string>;
+  language: string | null;
   onLanguageChange?: (locale: string | null) => void;
   onReducedMotionChange?: (reduced: boolean) => void;
   onAudioChange?: (enabled: boolean) => void;
@@ -253,9 +255,17 @@ export function SettingsDialog({
   const savingRef = useRef(false);
   useInstantDialog();
   useEffect(() => {
+    setSettings(current => current && current.language !== language ? { ...current, language } : current);
+  }, [language]);
+  useEffect(() => {
     let disposed = false;
     void command<LauncherSettings>("settings_get")
-      .then((value) => { if (!disposed) { setSettings(resolveSettings(value)); setProxyDraft(value?.proxy ?? null); } })
+      .then((value) => { if (!disposed) {
+        const saved = resolveSettings(value);
+        setSettings(saved);
+        onLanguageChange?.(saved.language);
+        setProxyDraft(value?.proxy ?? null);
+      } })
       .catch((error) => { if (!disposed) setError(String(error)); });
     return () => { disposed = true; };
   }, []);

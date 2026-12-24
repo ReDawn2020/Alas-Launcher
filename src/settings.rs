@@ -53,6 +53,11 @@ impl Default for Settings {
     }
 }
 
+const LANGUAGES: [(&str, &str); 5] = [
+    ("zh-CN", "zh-CN"), ("zh-TW", "zh-TW"), ("en", "en-US"),
+    ("ja", "ja-JP"), ("zh-neko", "zh-CN-neko"),
+];
+
 pub struct Store { connection: Mutex<rusqlite::Connection> }
 impl Store {
     pub fn new() -> Self {
@@ -120,8 +125,15 @@ impl Store {
         }
     }
     pub fn set(&self, settings: &Settings) -> Result<()> {
+        self.save(settings, None)
+    }
+    fn save(&self, settings: &Settings, online: Option<u16>) -> Result<()> {
         let mut connection = self.connection.lock().unwrap();
         let transaction = connection.transaction()?;
+        let changed = transaction.query_row(
+            "SELECT (SELECT value FROM settings WHERE key='language') IS NOT ?1",
+            [&settings.language], |row| row.get::<_, bool>(0),
+        )?;
         let upsert = |key: &str, value: &str| -> Result<()> {
             transaction.execute("INSERT INTO settings (key,value) VALUES (?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value", rusqlite::params![key, value])?;
             Ok(())
@@ -160,13 +172,85 @@ impl Store {
         }
         // 旧安装器保存的更新配置和令牌不再使用，也不留在设置库里。
         transaction.execute("DELETE FROM settings WHERE key IN ('skipUpdate','updateChannel','updateSource','useMirrorChyan','mirrorChyanCdk')", [])?;
+        if changed {
+            if let Some(port) = online {
+                let code = web_language(settings.language.clone())?;
+                crate::control_api::set_language(port, code)?;
+                upsert("languageSync", code)?;
+            } else {
+                upsert("languageSync", "pending")?;
+            }
+        }
         transaction.commit()?;
         Ok(())
     }
+    pub(crate) fn refresh_language(&self) {
+        let config = crate::setup::get_deploy_config();
+        let web = config.as_ref().and_then(|v| {
+            v.pointer("/Deploy/Webui/Language").or_else(|| v.get("Language"))?.as_str()
+        });
+        if let Err(error) = self.import_language(web, &crate::i18n::detect_locale()) {
+            warn!("Cannot read WebUI language: {error:#}");
+        }
+    }
+
+    // languageSync 记录上次同步的网页值；离线选择未送达前不接受旧配置回写。
+    fn import_language(&self, web: Option<&str>, system: &str) -> Result<()> {
+        let mut db = self.connection.lock().unwrap();
+        let tx = db.transaction()?;
+        let (saved, last): (Option<String>, Option<String>) = tx.query_row(
+            "SELECT (SELECT value FROM settings WHERE key='language'),
+                    (SELECT value FROM settings WHERE key='languageSync')", [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        if last.as_deref() == Some("pending") { return Ok(()); }
+        let marker = match LANGUAGES.iter().find(|(_, code)| Some(*code) == web) {
+            Some(&(locale, code)) if saved.is_none() && (last.as_deref() == web || last.is_none() && locale == system) => {
+                if locale == system { code } else { "pending" }
+            }
+            Some(&(locale, code)) => {
+                if saved.as_deref() != Some(locale) {
+                    tx.execute("INSERT OR REPLACE INTO settings VALUES ('language', ?1)", [locale])?;
+                }
+                code
+            }
+            None if web.is_none() && last.is_none() => "pending",
+            None => return Ok(()),
+        };
+        if last.as_deref() != Some(marker) {
+            tx.execute("INSERT OR REPLACE INTO settings VALUES ('languageSync', ?1)", [marker])?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub(crate) fn flush_language(&self, port: u16) -> Result<()> {
+        self.send_language(|code| crate::control_api::set_language(port, code))
+    }
+
+    fn send_language(&self, send: impl FnOnce(&str) -> Result<()>) -> Result<()> {
+        let db = self.connection.lock().unwrap();
+        let pending: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM settings WHERE key='languageSync' AND value='pending')",
+            [], |row| row.get(0),
+        )?;
+        if !pending { return Ok(()); }
+        let saved: Option<String> = db.query_row("SELECT (SELECT value FROM settings WHERE key='language')", [], |row| row.get(0))?;
+        let code = web_language(saved)?;
+        send(code)?;
+        db.execute("UPDATE settings SET value=?1 WHERE key='languageSync'", [code])?;
+        Ok(())
+    }
+
     pub fn keep_webview_on_tray(&self) -> bool { self.get().keep_webview_on_tray }
     pub fn auto_start_service(&self) -> bool { self.get().auto_start_service }
     #[cfg(test)]
     pub(crate) fn in_memory() -> Self { Self::memory() }
+}
+fn web_language(saved: Option<String>) -> Result<&'static str> {
+    let locale = saved.unwrap_or_else(crate::i18n::detect_locale);
+    LANGUAGES.iter().find(|(name, _)| *name == locale)
+        .map(|(_, code)| *code).ok_or_else(|| anyhow!("Unknown language"))
 }
 fn database_path() -> Result<PathBuf> {
     Ok(crate::repository::data_dir().join("launcher.db"))
@@ -174,10 +258,16 @@ fn database_path() -> Result<PathBuf> {
 #[tauri::command]
 pub(crate) fn settings_get(window: tauri::WebviewWindow, store: tauri::State<'_, Arc<Store>>) -> Result<Settings, String> {
     crate::launcher::authorize(&window, false)?;
-    Ok(store.get())
+    store.refresh_language();
+    let settings = store.get();
+    crate::i18n::apply_override(settings.language.as_deref());
+    Ok(settings)
 }
 #[tauri::command]
-pub(crate) fn settings_set(window: tauri::WebviewWindow, store: tauri::State<'_, Arc<Store>>, settings: Settings) -> Result<Settings, String> {
+pub(crate) fn settings_set(
+    window: tauri::WebviewWindow, store: tauri::State<'_, Arc<Store>>,
+    controller: tauri::State<'_, Arc<crate::launcher::Launcher>>, settings: Settings,
+) -> Result<Settings, String> {
     crate::launcher::authorize(&window, true)?;
     if let Some(color) = &settings.accent_color {
         if color.len() != 7 || !color.starts_with('#') || !color[1..].bytes().all(|c| c.is_ascii_hexdigit()) {
@@ -185,7 +275,8 @@ pub(crate) fn settings_set(window: tauri::WebviewWindow, store: tauri::State<'_,
         }
     }
     let previous = store.get();
-    store.set(&settings).map_err(|error| error.to_string())?;
+    let online = controller.snapshot().backend_running.then_some(controller.port());
+    store.save(&settings, online).map_err(|error| error.to_string())?;
     if previous.launch_on_startup != settings.launch_on_startup {
         if let Err(error) = crate::autostart::set_enabled(settings.launch_on_startup) {
             let _ = store.set(&previous);
@@ -306,6 +397,32 @@ fn read_source<T: serde::de::DeserializeOwned + Default>(value: Option<rusqlite:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn language_sync_round_trip() -> Result<()> {
+        for (locale, code) in LANGUAGES {
+            let store = Store::memory();
+            let mut settings = store.get();
+            settings.language = Some(locale.into());
+            store.set(&settings)?;
+            store.import_language(Some("zh-CN"), "en")?;
+            store.send_language(|value| { assert_eq!(value, code); Ok(()) })?;
+            store.send_language(|_| panic!("already synced"))?;
+            let other = Store::memory();
+            other.import_language(Some(code), "other")?;
+            assert_eq!(other.get().language.as_deref(), Some(locale));
+        }
+        let store = Store::memory();
+        store.import_language(None, "en")?;
+        let system = crate::i18n::detect_locale();
+        let mut sent = String::new();
+        store.send_language(|value| { sent = value.to_owned(); Ok(()) })?;
+        store.import_language(Some(&sent), &system)?;
+        assert_eq!(store.get().language, None);
+        store.import_language(Some("zh-CN-neko"), &system)?;
+        assert_eq!(store.get().language.as_deref(), Some("zh-neko"));
+        Ok(())
+    }
 
     #[test]
     fn media_defaults_are_compatible_with_existing_settings() {

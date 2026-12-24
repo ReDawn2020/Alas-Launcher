@@ -61,7 +61,7 @@ fn normalize_locale(input: &str) -> String {
 /// 通过 sys-locale crate 读取系统 locale（如 `zh_CN.UTF-8`、
 /// `ja-JP`），映射规则与 [`normalize_locale`] 一致；读取失败时
 /// 视为 `en`。
-fn detect_locale() -> String {
+pub(crate) fn detect_locale() -> String {
     let sys_locale = sys_locale::get_locale().unwrap_or_else(|| "en".to_string());
     tracing::info!("Detected system locale: {}", sys_locale);
 

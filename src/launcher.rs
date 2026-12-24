@@ -513,6 +513,10 @@ impl Launcher {
                     model.view.connection_error = None;
                 }
                 controller.start_session(task);
+                let store = controller.app.state::<Arc<crate::settings::Store>>();
+                if let Err(error) = store.flush_language(controller.port) {
+                    warn!("Language sync pending: {error:#}");
+                }
                 Ok(())
             })();
             let success = result.is_ok();
@@ -1127,7 +1131,7 @@ fn launcher_context(window: WebviewWindow) -> Result<serde_json::Value, String> 
     authorize(&window, false)?;
     info!("React page context ready: {}", window.label());
     Ok(
-        serde_json::json!({ "locale": rust_i18n::locale().to_string(), "version": env!("CARGO_PKG_VERSION"), "platform": std::env::consts::OS, "repositoryConfigured": crate::repository::configured() }),
+        serde_json::json!({ "locale": crate::i18n::detect_locale(), "version": env!("CARGO_PKG_VERSION"), "platform": std::env::consts::OS, "repositoryConfigured": crate::repository::configured() }),
     )
 }
 #[tauri::command]
@@ -1382,6 +1386,7 @@ pub(crate) fn run() -> Result<()> {
     let auto_start = std::env::var_os("AZURPILOT_RESUME_START").is_some();
     let settings_store = Arc::new(crate::settings::Store::new());
     // 启动时恢复已保存的语言覆盖，Rust 侧消息与前端一致。
+    settings_store.refresh_language();
     crate::i18n::apply_override(settings_store.get().language.as_deref());
     std::env::remove_var("AZURPILOT_RESUME_START");
     info!("Starting React launcher {}", env!("CARGO_PKG_VERSION"));

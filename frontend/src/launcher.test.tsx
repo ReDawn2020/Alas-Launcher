@@ -202,6 +202,20 @@ describe("launcher settings", () => {
     fireEvent.click(screen.getByRole("switch", { name: "Prevent automatic sleep" }));
     await waitFor(() => expect(bridge.command).toHaveBeenCalledWith("settings_set", { settings: { ...resolveSettings(), reducedMotion: true, preventSleep: true } }));
   });
+  it("syncs language on focus with the dialog open and restores system language", async () => {
+    await mount();
+    await openSettings();
+    mockSettings(resolveSettings({ language: "ja" }));
+    fireEvent.focus(window);
+    const ja = translator("ja");
+    const field = await screen.findByRole("combobox", { name: ja("settings_language") });
+    await waitFor(() => expect(field.textContent).toContain("日本語"));
+    fireEvent.click(field);
+    fireEvent.click(await screen.findByRole("option", { name: ja("lang_auto") }));
+    await screen.findByRole("combobox", { name: "Language" });
+    expect(document.documentElement.lang).toBe("en");
+    expect(bridge.command).toHaveBeenCalledWith("settings_set", { settings: expect.objectContaining({ language: null }) });
+  });
   it("keeps all five language choices", async () => {
     await mount();
     await openSettings();

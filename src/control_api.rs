@@ -1,6 +1,6 @@
 //! 后端 WebUI v1 调度器控制通道。
 //!
-//! 仅服务于托盘菜单：向本机后端建立一条短连接至
+//! 托盘菜单与语言设置向本机后端建立一条短连接至
 //! `ws://127.0.0.1:<port>/api/v1/ws?channel=control`，复用后端已有的
 //! `instances.list` / `scheduler.start` / `scheduler.stop`。客户端不带 Origin，
 //! 通过后端的来源校验；设置了访问密码时仍需执行 `auth.login`。
@@ -157,6 +157,11 @@ impl Connection {
         }
     }
 
+    fn set_language(&mut self, language: &str) -> Result<()> {
+        self.call("settings.patch", json!({"values": {"Language": language}}))?;
+        Ok(())
+    }
+
     fn list(&mut self) -> Result<Vec<InstanceInfo>> {
         let result = self.call("instances.list", json!({}))?;
         serde_json::from_value(result).context("invalid instances.list result")
@@ -191,6 +196,10 @@ impl Connection {
         }
         Ok(BatchResult { succeeded, failed })
     }
+}
+
+pub(crate) fn set_language(port: u16, language: &str) -> Result<()> {
+    Connection::open(port)?.set_language(language)
 }
 
 pub(crate) fn instances(port: u16) -> Result<Vec<InstanceInfo>> {
@@ -283,6 +292,16 @@ mod tests {
             assert!(matches!(socket.read(), Err(_) | Ok(Message::Close(_))));
         });
         (port, worker)
+    }
+
+    #[test]
+    fn language_sync_uses_deploy_patch() {
+        let (port, worker) = fake_backend(vec![Exchange::success(
+            "settings.patch", json!({"values": {"Language": "ja-JP"}}),
+            json!({"updated": {"Language": "ja-JP"}}),
+        )]);
+        Connection::open_with_password(port, None).unwrap().set_language("ja-JP").unwrap();
+        worker.join().unwrap();
     }
 
     fn instance_snapshot() -> Value {

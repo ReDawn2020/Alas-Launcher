@@ -89,13 +89,15 @@ export function App({ defaultAccentColor = "#4cc2ff" }: { defaultAccentColor?: s
   );
   const connection = location.hash.startsWith("#/connection-error");
   useEffect(() => {
+    document.documentElement.lang = localeOverride ?? context.locale;
+  }, [localeOverride, context.locale]);
+  useEffect(() => {
     let disposed = false;
     let cleanup: (() => void) | undefined;
     getContext()
       .then((c) => {
         if (!disposed) {
           setContext(c);
-          document.documentElement.lang = c.locale;
           // 首次启动且尚未配置仓库时，自动打开设置窗口引导填写地址与分支。
           if (c.repositoryConfigured === false) setSettingsOpen(true);
         }
@@ -117,20 +119,23 @@ export function App({ defaultAccentColor = "#4cc2ff" }: { defaultAccentColor?: s
       if (refreshImage) setBackgroundRevision((revision) => revision + 1);
       setMediaPrefsLoaded(true);
     };
+    let revision = 0;
     const loadSettings = (event?: Event) => {
+      const request = ++revision;
       const detail = (event as CustomEvent<SettingsChangedDetail> | undefined)?.detail;
       if (detail?.settings) {
         applySettings(detail.settings, detail.refreshImage);
         return;
       }
       command<LauncherSettings>("settings_get")
-        .then((s) => applySettings(s))
+        .then((s) => { if (request === revision) applySettings(s); })
         .catch(() => {
           /* 设置读取失败时沿用系统语言与默认偏好 */
         })
         .finally(() => { if (!disposed) setMediaPrefsLoaded(true); });
     };
     loadSettings();
+    window.addEventListener("focus", loadSettings);
     window.addEventListener(SETTINGS_CHANGED_EVENT, loadSettings);
     subscribe(
       (s) => {
@@ -151,6 +156,7 @@ export function App({ defaultAccentColor = "#4cc2ff" }: { defaultAccentColor?: s
       });
     return () => {
       disposed = true;
+      window.removeEventListener("focus", loadSettings);
       window.removeEventListener(SETTINGS_CHANGED_EVENT, loadSettings);
       cleanup?.();
     };
@@ -758,10 +764,8 @@ export function App({ defaultAccentColor = "#4cc2ff" }: { defaultAccentColor?: s
           useProxyLabel={t("settings_use_proxy")}
           proxyLabel={t("settings_proxy")}
           proxyPlaceholder={t("settings_proxy_placeholder")}
-          onLanguageChange={(locale) => {
-            setLocaleOverride(locale);
-            document.documentElement.lang = locale ?? context.locale;
-          }}
+          language={localeOverride}
+          onLanguageChange={setLocaleOverride}
           onReducedMotionChange={setReducedMotion}
           onAudioChange={setAudioEnabled}
           onDisableBackgroundVideoChange={setDisableBackgroundVideo}
