@@ -290,8 +290,9 @@ class ProbeRuntimeTests(unittest.TestCase):
         self.addCleanup(os.chdir, Path.cwd())
         os.chdir(self.base)
 
-    def execute_probe(self, *, missing_module=None, bad_model=None, model_error=None,
-                      wrong_output=None, providers=None, image_roundtrip=True, pydantic_version="2.13.4"):
+    def execute_probe(self, *, missing_module=None, bad_model=None, model_error=None, modern=False,
+                      wrong_output=None, providers=None, bad_session=False, image_roundtrip=True,
+                      pydantic_version="2.13.4"):
         pixels, rgb, sample = object(), object(), object()
         np = types.SimpleNamespace(
             uint8=object(),
@@ -306,6 +307,9 @@ class ProbeRuntimeTests(unittest.TestCase):
         imports, inferred = [], []
         models = types.SimpleNamespace()
 
+        class InferenceSession:
+            pass
+
         def new_model(name):
             model = types.SimpleNamespace()
 
@@ -314,9 +318,17 @@ class ProbeRuntimeTests(unittest.TestCase):
                 inferred.append(name)
                 if name == bad_model and model_error:
                     raise model_error
-                model._session = types.SimpleNamespace(get_providers=mock.Mock(
-                    return_value=providers if name == bad_model and providers is not None else ["CPUExecutionProvider"]))
-                return wrong_output if name == bad_model and wrong_output is not None else ["1", "2"]
+                session = types.SimpleNamespace() if name == bad_model and bad_session else InferenceSession()
+                session.get_providers = mock.Mock(
+                    return_value=providers if name == bad_model and providers is not None else ["CPUExecutionProvider"])
+                if modern:
+                    engine = types.SimpleNamespace(session=session)
+                    model.model = types.SimpleNamespace(text_rec=types.SimpleNamespace(session=engine))
+                else:
+                    model._session = session
+                if name == bad_model and wrong_output is not None:
+                    return wrong_output
+                return "12" if modern else ["1", "2"]
 
             model.atomic_ocr_for_single_line = mock.Mock(side_effect=infer)
             return model
@@ -329,8 +341,18 @@ class ProbeRuntimeTests(unittest.TestCase):
         )}
         modules.update({"numpy": np, "cv2": cv2, "av": av,
                         "pydantic": types.SimpleNamespace(__version__=pydantic_version),
-                        "onnxruntime": types.SimpleNamespace(__version__="1.27.0"),
+                        "onnxruntime": types.SimpleNamespace(__version__="1.27.0", InferenceSession=InferenceSession),
                         "module.ocr.models": types.SimpleNamespace(OCR_MODEL=models)})
+        if modern:
+            def cpu_models(*, config):
+                self.assertEqual(config.Optimization_OcrBackend, "onnxruntime")
+                self.assertEqual(config.Optimization_OcrDevice, "cpu")
+                self.assertIs(config.Optimization_OcrWindowsMlVendorEp, False)
+                return models
+
+            modules["module.ocr.models"] = types.SimpleNamespace(
+                OCR_MODEL=types.SimpleNamespace(config=None), OcrModel=cpu_models)
+            modules["module.ocr.settings"] = types.SimpleNamespace(OcrConfig=lambda config: config)
 
         def import_module(name):
             imports.append(name)
@@ -364,6 +386,28 @@ class ProbeRuntimeTests(unittest.TestCase):
         checked.av.VideoFrame.from_ndarray.assert_called_once_with(checked.rgb, format="rgb24")
         checked.frame.to_ndarray.assert_called_once_with(format="rgb24")
 
+    def test_configurable_probe_reads_each_recognition_session_after_inference(self):
+        checked = self.execute_probe(modern=True)
+        self.assertEqual(checked.inferred, list(self.MODELS))
+        for name in self.MODELS:
+            model = getattr(checked.models, name)
+            model.atomic_ocr_for_single_line.assert_called_once()
+            model.model.text_rec.session.session.get_providers.assert_called_once_with()
+            self.assertEqual(checked.result["models"][name],
+                             {"inference": "passed", "providers": ["CPUExecutionProvider"]})
+
+    def test_configurable_model_rejects_missing_cpu_or_wrong_output_contract(self):
+        with self.assertRaisesRegex(RuntimeError, "CPU provider missing: jp"):
+            self.execute_probe(modern=True, bad_model="jp", providers=["CUDAExecutionProvider"])
+        for invalid in (["1", "2"], 12, b"12"):
+            with self.subTest(output=invalid), self.assertRaisesRegex(RuntimeError, "incompatible type: tw"):
+                self.execute_probe(modern=True, bad_model="tw", wrong_output=invalid)
+
+    def test_provider_shaped_object_cannot_replace_an_onnx_session(self):
+        for modern in (False, True):
+            with self.subTest(modern=modern), self.assertRaisesRegex(RuntimeError, "session unavailable: cnocr"):
+                self.execute_probe(modern=modern, bad_model="cnocr", bad_session=True)
+
     def test_missing_required_runtime_or_compatibility_module_aborts_probe(self):
         for name in ("module.device.pkg_resources", "onnxruntime", "module.api.app"):
             with self.subTest(missing_module=name), self.assertRaises(ImportError):
@@ -376,9 +420,10 @@ class ProbeRuntimeTests(unittest.TestCase):
             self.execute_probe(pydantic_version="1.10.2")
 
     def test_any_missing_or_invalid_model_aborts_instead_of_reporting_import_only_success(self):
-        for name in self.MODELS:
-            with self.subTest(model=name), self.assertRaisesRegex(RuntimeError, "model unavailable"):
-                self.execute_probe(bad_model=name, model_error=RuntimeError("model unavailable"))
+        for modern in (False, True):
+            for name in self.MODELS:
+                with self.subTest(model=name, modern=modern), self.assertRaisesRegex(RuntimeError, "model unavailable"):
+                    self.execute_probe(modern=modern, bad_model=name, model_error=RuntimeError("model unavailable"))
 
     def test_each_model_requires_cpu_provider_and_list_of_string_output(self):
         for name in self.MODELS:

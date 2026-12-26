@@ -71,7 +71,7 @@ docker compose up -d --no-build
 
 1. 空目录首次克隆；已有 Git 仓库在 `ALAS_AUTO_UPDATE=true` 时 fetch 所选分支，然后强制将跟踪文件与分支对齐到该提交。未提交的跟踪文件改动与本地提交会被覆盖；未跟踪/忽略文件保留，有路径碰撞则停止并报错，不 `clean`、不 `stash`、不改 origin。远端 fetch 失败则继续使用现有代码。非 Git 目录不更新。
 2. 依据项目文件、镜像入口、解释器和架构指纹选择 `/data/state/runtimes/uv-*` 私有环境，每次执行 `uv sync --locked`。不下载另一套 Python，不改后端的项目文件、锁和 override/index 配置。
-3. 每次启动检查主要导入、OpenCV/PyAV 图像往返、Pydantic 2，并对五个原始 OCR ONNX 模型各执行一次 CPU 推理。失败时停止且保留环境，不借 `.ready` 跳过检查。
+3. 每次启动检查主要导入、OpenCV/PyAV 图像往返、Pydantic 2，并对五个 OCR 入口各执行一次 ONNX CPU 推理。旧版检查 CnOCR 的字符列表，新版检查 AlOcr 的字符串；两者都核对实际识别会话的 CPU 提供程序。失败时停止且保留环境，不借 `.ready` 跳过检查。
 4. 前端源码变化时复制到 `/data/state/frontends/<指纹>/source`，运行 `npm ci --include=dev` 与 `npm run build`。相同指纹的完整构建可复用，不改后端已跟踪的前端产物。
 5. 在内存中覆盖 Git/ADB/Python 路径和 WebUI 更新入口，然后启动 ASGI 服务。后端源码、模拟器和调度器模块不打补丁；业务配置由后端正常读写。
 
