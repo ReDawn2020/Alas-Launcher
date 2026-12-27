@@ -96,12 +96,57 @@ def prepare_backend():
     install_adapters(State.deploy_config, UpdateService)
 
 
+def memory_low(meminfo=Path('/proc/meminfo'), cgroup=Path('/sys/fs/cgroup')):
+    # Linux reports host memory in KiB, but cgroup v2 reports bytes.
+    stats = {line.split(':')[0]: int(line.split()[1]) * 1024
+             for line in meminfo.read_text().splitlines()
+             if line.startswith(('MemTotal:', 'MemAvailable:'))}
+    def low(free, total):
+        return free <= max(256 * 1024**2, total // 20)
+
+    if low(stats['MemAvailable'], stats['MemTotal']):
+        return True
+    limit = cgroup / 'memory.max'
+    if not limit.exists():
+        return False
+    raw = limit.read_text().strip()
+    if raw == 'max':
+        return False
+    total = int(raw)
+    return low(total - int((cgroup / 'memory.current').read_text()), total)
+
+
+def memory_watchdog(stop):
+    import ctypes
+    import gc
+    import logging
+    log = logging.getLogger('alas.memory')
+    trim = getattr(ctypes.CDLL(None), 'malloc_trim', None)
+    while not stop.wait(60):
+        try:
+            if memory_low():
+                collected = gc.collect()
+                trimmed = bool(trim and trim(0))
+                log.info('Low memory: collected=%d trimmed=%s', collected, trimmed)
+        except (OSError, ValueError, KeyError) as error:
+            log.warning('Memory check failed: %s', error)
+
+
 def main():
     prepare_backend()
+    import threading
     import uvicorn
-    # The factory consumes the password and preserves explicit --key/--run.
-    uvicorn.run(app, host="0.0.0.0", port=22267, factory=True,
-                proxy_headers=False)
+    # Only the server process owns this thread, never forkserver workers.
+    stop = threading.Event()
+    enabled = os.environ.get('ALAS_MEMORY_WATCHDOG', 'true').lower() not in ('0', 'false', 'off', 'no')
+    if sys.platform == 'linux' and enabled:
+        print('[ALAS] Memory watchdog enabled (60s)', flush=True)
+        threading.Thread(target=memory_watchdog, args=(stop,), name='alas-memory', daemon=True).start()
+    try:
+        uvicorn.run(app, host="0.0.0.0", port=22267, factory=True,
+                    proxy_headers=False)
+    finally:
+        stop.set()
 
 
 if __name__ == "__main__":
