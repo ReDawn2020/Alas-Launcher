@@ -2,6 +2,8 @@
 !Dockerfile
 !container.py
 !headless.py
+!rknn-runtime.md
+!rknn-runtime.so
 !probe_runtime.py
 !runtime.json
 !uv-bootstrap.txt

@@ -18,7 +18,7 @@ ARCHITECTURES = ("arm64", "amd64")
 COMMON_FILES = (
     ".dockerignore", "Dockerfile", "BUILD.md", "LICENSE", "VALIDATION.md",
     "build-image.sh", "container.py", "headless.py", "probe_runtime.py",
-    "runtime.json", "uv-bootstrap.txt",
+    "runtime.json", "uv-bootstrap.txt", "rknn-runtime.md", "compose.rk3588.yaml",
 )
 VERIFICATION_FILES = ("REPORT.md", "tests.log", "tests.json", "inputs.json")
 

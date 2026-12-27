@@ -1,0 +1,9 @@
+# Linux ARM64 only. Select the card bound to RKNPU, not the display GPU.
+services:
+  alas:
+    image: alas-redawnui:rk3588
+    build:
+      args:
+        ALAS_RKNN_RUNTIME: local
+    devices:
+      - "${ALAS_RKNN_CARD:-/dev/dri/card1}:${ALAS_RKNN_CARD:-/dev/dri/card1}:rw"

@@ -28,6 +28,12 @@ RUN python -m pip install --no-cache-dir --no-deps --only-binary=:all: --require
     && python -c "import platform, sys; assert sys.version_info[:3] == (3, 14, 9); assert platform.machine() == {'arm64': 'aarch64', 'amd64': 'x86_64'}[sys.argv[1]]" "$TARGETARCH" \
     && uv --version && node --version && npm --version && adb version
 COPY container.py headless.py probe_runtime.py runtime.json /opt/alas-container/
+COPY rknn-runtime.* /tmp/rknn-runtime/
+ARG ALAS_RKNN_RUNTIME=off
+RUN if [ "$TARGETARCH" = arm64 ] && [ "$ALAS_RKNN_RUNTIME" = local ]; then \
+      cd /tmp/rknn-runtime && echo '4b6cc575bedf8952b13db4b1190fa3b3d2ac213f00be774ff6ccd19d651970c0  rknn-runtime.so' | sha256sum -c - && \
+      install -m 755 rknn-runtime.so /usr/local/lib/librknnrt.so && ldconfig; \
+    fi
 # The backend repository owns its exact dependency lock and original ONNX files.
 # First startup syncs a clean private venv and tests all five OCR models.
 WORKDIR /data
