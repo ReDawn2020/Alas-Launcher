@@ -298,16 +298,6 @@ def prepare_frontend(root, state, python):
     # directory for additions/removals, so old files cannot leak across versions.
     shutil.copytree(root / "frontend", source, dirs_exist_ok=True,
                     ignore=shutil.ignore_patterns("node_modules", "dist", ".git", ".cache", "*.tsbuildinfo"))
-    # tsc also checks the OCR and translation tests, which import ../module/config JSON.
-    # Keep the repository layout in the private build without copying the Python tree.
-    config = root / "module" / "config"
-    for schema in [config / "argument" / "args.json", *(config / "i18n").glob("*.json")]:
-        if schema.is_file():
-            target = build / schema.relative_to(root)
-            if not target.resolve().is_relative_to(build.resolve()):
-                continue  # Older board builds already link module to the live repository.
-            target.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(schema, target)
     environment = child_environment(python)
     run(["npm", "ci", "--include=dev", "--no-audit", "--no-fund"], source, environment)
     run(["npm", "run", "build"], source, environment)
