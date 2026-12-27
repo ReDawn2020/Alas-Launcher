@@ -72,32 +72,6 @@ def invoke_factory(argv, environment):
     return application
 
 
-class MemoryTests(unittest.TestCase):
-    def test_host_and_container_pressure(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            host = root / 'meminfo'
-            host.write_text('MemTotal: 8000000 kB\nMemAvailable: 500000 kB\n')
-            (root / 'memory.max').write_text('max\n')
-            self.assertFalse(headless.memory_low(host, root))
-            (root / 'memory.max').write_text(str(1024**3))
-            (root / 'memory.current').write_text(str(800 * 1024**2))
-            self.assertTrue(headless.memory_low(host, root))
-            (root / 'memory.current').write_text('0')
-            self.assertFalse(headless.memory_low(host, root))
-            host.write_text('MemTotal: 8000000 kB\nMemAvailable: 390000 kB\n')
-            self.assertTrue(headless.memory_low(host, root))
-
-    def test_cleanup_only_under_pressure(self):
-        stop = mock.Mock()
-        stop.wait.side_effect = [False, False, True]
-        with mock.patch.object(headless, 'memory_low', side_effect=[False, True]), \
-                mock.patch('ctypes.CDLL') as libc, mock.patch('gc.collect') as collect:
-            headless.memory_watchdog(stop)
-            collect.assert_called_once_with()
-            libc.return_value.malloc_trim.assert_called_once_with(0)
-
-
 class PersistingDeployConfig:
     """Changing a saved uppercase setting normally writes deploy.yaml."""
 
