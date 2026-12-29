@@ -346,6 +346,8 @@ def main(arguments=None):
                         "current": "仓库已对齐到所选分支的最新提交", "disabled": "启动更新已关闭",
                         "not-git": "使用已有非 Git 源码，不自动更新", "offline": "远端暂不可用，继续使用已有代码"}
             log(messages[outcome])
+            if Path("/run/alas-redroid/control.sock").is_socket():
+                log("已检测到本机 ReDroid 管理接口，可在模拟器设置中自动检测")
             if not (root / "gui.py").is_file():
                 raise BootstrapError("当前目录没有 gui.py")
             python = prepare_runtime(root, state)

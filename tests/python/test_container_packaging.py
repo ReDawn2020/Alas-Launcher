@@ -53,6 +53,9 @@ class DockerPackageTests(unittest.TestCase):
                 self.assertIn(("platform: linux/" + arch).encode(), entries["compose.yaml"])
                 self.assertIn(b"context: .\n", entries["compose.yaml"])
                 self.assertNotIn(b"../linux-arm64", entries["compose.yaml"])
+                self.assertIn("redroid_bridge.py", entries)
+                self.assertIn(b"redroid-control:", entries["compose.redroid.yaml"])
+                self.assertNotIn(b"docker.sock", entries["compose.yaml"])
                 for name, data in entries.items():
                     self.assertNotIn(b"PRIVATE TEST SENTINEL", data, name)
                 for line in entries["SHA256SUMS"].decode().splitlines():

@@ -1,0 +1,47 @@
+# Optional overlay. Only the isolated controller receives the Docker socket.
+services:
+  alas:
+    networks: [default, redroid]
+    volumes:
+      - redroid-control:/run/alas-redroid:ro
+    depends_on:
+      redroid-control:
+        condition: service_healthy
+  redroid-control:
+    image: python:3.14.9-slim-bookworm
+    command: ["python", "-IBu", "/redroid_bridge.py"]
+    environment:
+      REDROID_NETWORK: "${REDROID_NETWORK:?Set the existing ReDroid network}"
+      REDROID_NAMES: "${REDROID_NAMES:?Set allowed container names separated by commas}"
+    network_mode: none
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+      - type: bind
+        source: ./redroid_bridge.py
+        target: /redroid_bridge.py
+        read_only: true
+        bind:
+          create_host_path: false
+      - redroid-control:/run/alas-redroid
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -Ic
+        - >-
+          import socket; s=socket.socket(socket.AF_UNIX); s.connect('/run/alas-redroid/control.sock');
+          s.sendall(b'{"action":"list"}\n'); assert b'result' in s.recv(256)
+      interval: 20s
+      timeout: 10s
+      start_period: 5s
+      retries: 3
+    restart: unless-stopped
+networks:
+  redroid:
+    external: true
+    name: "${REDROID_NETWORK:?Set the existing ReDroid network}"
+volumes:
+  redroid-control:

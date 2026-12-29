@@ -119,6 +119,26 @@ docker compose logs --tail=100 alas
 
 日志应出现五个模型 `inference: passed` 与“准备完成，启动 ReDawnUI”，HTTP `/healthz` 应成功，再验证浏览器登录、静态资源、ADB 截图、真实截图 OCR 和一个短任务。20 分钟健康启动宽限不是首次启动完成时间保证；白图探针不评价真实识别质量，HTTP 健康不代表设备任务通过。
 
+## 可选的同机 ReDroid 管理
+
+仅用于与 ALAS 位于同一台 Docker 主机的实例。独立构建包已经包含 `compose.redroid.yaml` 和 `redroid_bridge.py`。如果直接使用仓库中的 amd64 目录，请先从相邻的 linux-arm64 目录将这两个文件复制到 compose.yaml 旁。
+
+将实际的 Docker 网络名及允许管理的容器名写入本地 `.env`，并设置强 WebUI 密码。例如
+
+```dotenv
+REDROID_NETWORK=android
+REDROID_NAMES=ReDroid-1,ReDroid-2
+```
+
+```bash
+docker compose -f compose.yaml -f compose.redroid.yaml config --quiet
+docker compose -f compose.yaml -f compose.redroid.yaml up -d
+```
+
+启用 RK3588 时在上述两个文件之间加入 `-f compose.rk3588.yaml`。后续更新继续使用同一组文件。ALAS 模拟器设置中选择 ReDroid，填 `ReDroid-1:5555` 或留为 auto 并点击自动探测。多台设备时从列表选择，保存后再启停。仅有远程 ADB 的连接仍可操作游戏，无法管理远端容器。
+
+只有隔离的 redroid-control 服务挂载 Docker 套接字。即使只读挂载，持有该套接字也有高权限，请限制控制脚本和部署目录的写权限。服务不开网络端口，仅通过专用 Unix 套接字处理指定网络和名单中的 ReDroid，排除退出后自动删除的容器。ALAS 本身不需要 Docker 套接字或特权模式。禁用时先停止使用自动启停，按原始配置重新创建 ALAS 并移除 redroid-control 服务，保留各实例的数据。
+
 ## 排错与验证范围
 
 - `exec format error`：检查镜像平台、宿主 CPU、builder 节点和跨架构执行支持，必要时在原生目标主机重建。
