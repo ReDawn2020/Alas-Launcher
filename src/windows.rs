@@ -601,17 +601,28 @@ pub(crate) fn main_window_titlebar_injection_script() -> String {
                 closeMenu.addEventListener('pointerdown', event => event.stopPropagation());
                 document.documentElement.appendChild(closeMenu);
             }
+            const controls = titlebar.querySelector('.header-icon');
             const syncTitlebarLayout = () => {
                 try {
-                    const topbar = document.querySelector('.topbar, header, #topbar, [class*="topbar"], [class*="Header"]');
+                    // offsetWidth 与 CSS 使用同一坐标系，页面缩放后不再乘第二次比例。
+                    const right = parseFloat(getComputedStyle(controls).right) || 0;
+                    const inset = Math.ceil(controls.offsetWidth + right + 12) + 'px';
+                    const root = document.documentElement.style;
+                    if (root.getPropertyValue('--azurpilot-controls-inset') !== inset) {
+                        root.setProperty('--azurpilot-controls-inset', inset);
+                    }
+                    const topbar = document.querySelector('.modern-page-nav')
+                        || document.querySelector('.topbar, header, #topbar, [class*="topbar"], [class*="Header"]');
                     let h = 0;
                     if (topbar) {
                         const rect = topbar.getBoundingClientRect();
                         // 只认可"贴视口顶且高度合理"的顶栏：过高的容器（如
                         // 首次运行向导里类名含 Header 的大块容器）或不在窗口
                         // 顶部的一律视为误判，控件条保持固定在窗口右上角。
-                        if (rect.height > 20 && rect.height <= 120 && rect.top <= 4) {
-                            h = rect.height;
+                        if (topbar.offsetHeight > 20 && topbar.offsetHeight <= 120 && rect.top <= 4) {
+                            h = topbar.offsetHeight;
+                            const reservedTop = parseFloat(getComputedStyle(topbar).getPropertyValue('--launcher-row-height'));
+                            if (reservedTop > 0 && reservedTop < h) h = reservedTop;
                         }
                     }
                     if (!h) {
@@ -718,7 +729,7 @@ pub(crate) fn main_window_titlebar_injection_script() -> String {
                 const tbRect = titlebar.getBoundingClientRect();
                 const titlebarHeight = tbRect.height || 56;
                 const titlebarTop = tbRect.top || 0;
-                const reservedRight = 148;
+                const reservedRight = window.innerWidth - controls.getBoundingClientRect().left;
                 if (event.clientY < titlebarTop || event.clientY > titlebarTop + titlebarHeight || event.clientX > window.innerWidth - reservedRight) return;
                 const target = event.target;
                 if (!target || !(target instanceof Element)) return;
@@ -736,7 +747,7 @@ pub(crate) fn main_window_titlebar_injection_script() -> String {
                 const tbRect = titlebar.getBoundingClientRect();
                 const titlebarHeight = tbRect.height || 56;
                 const titlebarTop = tbRect.top || 0;
-                const reservedRight = 148;
+                const reservedRight = window.innerWidth - controls.getBoundingClientRect().left;
                 if (event.clientY < titlebarTop || event.clientY > titlebarTop + titlebarHeight || event.clientX > window.innerWidth - reservedRight) return;
                 const target = event.target;
                 if (!target || !(target instanceof Element)) return;
@@ -826,6 +837,9 @@ mod tests {
             assert!(titlebar_script.contains("background:rgba(250,250,247,.78)"));
             assert!(titlebar_script.contains(".icon-close{color:#e64f58}"));
             assert!(titlebar_script.contains("--azurpilot-titlebar-height:56px"));
+            assert!(titlebar_script.contains("--azurpilot-controls-inset"));
+            assert!(titlebar_script.contains("controls.offsetWidth + right"));
+            assert!(titlebar_script.contains("h = topbar.offsetHeight"));
             assert!(titlebar_script.contains("transform:translateY(-6px) scale(.96)"));
             assert!(!titlebar_script.contains("scale(.72)"));
             assert!(titlebar_script.contains("azurpilot-close-menu"));
