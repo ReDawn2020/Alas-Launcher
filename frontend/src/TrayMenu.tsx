@@ -19,9 +19,18 @@ const items: { id: string; key: Key; icon: ComponentType }[] = [
   { id: "toggle", key: "toggle_home", icon: Eye16Regular },
 ];
 
+const staggerLabels = {
+  independent: "stagger_independent",
+  idle: "stagger_idle",
+  waiting: "stagger_waiting",
+  running: "stagger_running",
+  exempt: "stagger_exempt",
+} as const;
+
 interface InstanceInfo {
   name: string;
   status: string;
+  stagger?: keyof typeof staggerLabels;
 }
 
 interface TrayView {
@@ -188,7 +197,8 @@ export function TrayMenu() {
                 </span>
                 <span className={styles.instanceName}>{instance.name}</span>
                 <span className={styles.status} data-running={running}>
-                  {t(running ? "scheduler_running" : "scheduler_stopped")}
+                  {t(running && instance.stagger ? staggerLabels[instance.stagger] :
+                    running ? "scheduler_running" : "scheduler_stopped")}
                 </span>
               </button>
             );

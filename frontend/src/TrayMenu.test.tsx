@@ -9,7 +9,7 @@ vi.mock("@tauri-apps/api/event", () => ({ listen: bridge.listen }));
 interface TestTrayView {
   locale: string;
   reducedMotion: boolean;
-  instances: { name: string; status: string }[];
+  instances: { name: string; status: string; stagger?: string }[];
   opening?: boolean;
 }
 const initial = (): TestTrayView => ({ locale: "en", reducedMotion: false, instances: [] });
@@ -55,6 +55,20 @@ describe("Fluent tray popup", () => {
     act(() => receive({ payload: initial() }));
     expect(screen.getAllByRole("menuitem")).toHaveLength(3);
     expect(screen.queryByText("主号")).toBeNull();
+  });
+
+  it("shows stagger states without changing live scheduler actions", async () => {
+    await mount();
+    const labels = ["排队中", "轮换中", "临时豁免", "等待任务", "独立运行"];
+    const instances = ["waiting", "running", "exempt", "idle", "independent"].map((stagger, i) =>
+      ({ name: "设备" + i, status: "running", stagger }));
+    act(() => receive({ payload: { ...initial(), locale: "zh-CN", instances } }));
+    labels.forEach((label, i) => {
+      const row = screen.getByRole("menuitem", { name: new RegExp("设备" + i) });
+      expect(row.textContent).toContain(label);
+      fireEvent.click(row);
+      expect(bridge.command).toHaveBeenCalledWith("tray_menu_action", { id: "scheduler:stop:设备" + i });
+    });
   });
 
   it("supports initial focus, arrows, wrapping, Home, End, Tab and Escape", async () => {

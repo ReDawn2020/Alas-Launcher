@@ -346,7 +346,16 @@ fn menu_entries(instances: &[control_api::InstanceInfo]) -> Vec<Option<(String, 
         entries.push(None);
         for item in instances {
             let (action, status) = if item.status == "running" {
-                ("stop", t!("launcher.scheduler_running"))
+                use control_api::StaggerState;
+                let text = match item.stagger {
+                    Some(StaggerState::Independent) => t!("launcher.stagger_independent"),
+                    Some(StaggerState::Idle) => t!("launcher.stagger_idle"),
+                    Some(StaggerState::Waiting) => t!("launcher.stagger_waiting"),
+                    Some(StaggerState::Running) => t!("launcher.stagger_running"),
+                    Some(StaggerState::Exempt) => t!("launcher.stagger_exempt"),
+                    None => t!("launcher.scheduler_running"),
+                };
+                ("stop", text)
             } else {
                 ("start", t!("launcher.scheduler_stopped"))
             };
@@ -604,6 +613,8 @@ mod tests {
         control_api::InstanceInfo {
             name: name.into(),
             status: status.into(),
+            current_task: None,
+            stagger: None,
         }
     }
 

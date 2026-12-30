@@ -43,6 +43,61 @@ pub(crate) struct InstanceInfo {
     pub name: String,
     #[serde(default)]
     pub status: String,
+    #[serde(default, rename = "currentTask", skip_serializing)]
+    pub current_task: Option<String>,
+    #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
+    pub stagger: Option<StaggerState>,
+}
+
+#[derive(Clone, Copy, Debug, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum StaggerState {
+    Independent,
+    Idle,
+    Waiting,
+    Running,
+    Exempt,
+}
+
+#[derive(Deserialize)]
+struct StaggerSnapshot {
+    config: StaggerConfig,
+    queue: Vec<QueueEntry>,
+}
+
+#[derive(Deserialize)]
+struct StaggerConfig {
+    enabled: bool,
+    groups: Vec<StaggerGroup>,
+}
+
+#[derive(Deserialize)]
+struct StaggerGroup {
+    members: Vec<String>,
+}
+
+#[derive(Deserialize)]
+struct QueueEntry {
+    name: String,
+    state: String,
+}
+
+impl StaggerSnapshot {
+    fn state_for(&self, item: &InstanceInfo) -> Option<StaggerState> {
+        if !self.config.enabled || item.status != "running" {
+            return None;
+        }
+        if !self.config.groups.iter().any(|g| g.members.contains(&item.name)) {
+            return Some(StaggerState::Independent);
+        }
+        match self.queue.iter().find(|e| e.name == item.name).map(|e| e.state.as_str()) {
+            Some("waiting") => Some(StaggerState::Waiting),
+            Some("running") => Some(StaggerState::Running),
+            Some("exempt") => Some(StaggerState::Exempt),
+            None if item.current_task.as_deref().unwrap_or_default().is_empty() => Some(StaggerState::Idle),
+            _ => None,
+        }
+    }
 }
 
 /// 批量操作结果：成功数 + 失败明细（实例名、错误原因）。
@@ -162,9 +217,24 @@ impl Connection {
         Ok(())
     }
 
-    fn list(&mut self) -> Result<Vec<InstanceInfo>> {
+    fn schedulers(&mut self) -> Result<Vec<InstanceInfo>> {
         let result = self.call("instances.list", json!({}))?;
         serde_json::from_value(result).context("invalid instances.list result")
+    }
+
+    // 错峰状态仅用于显示。旧版后端、权限不足或暂时读不到队列时照常提供启停操作。
+    fn list(&mut self) -> Result<Vec<InstanceInfo>> {
+        let mut items = self.schedulers()?;
+        if items.iter().any(|item| item.status == "running") {
+            if let Some(snapshot) = self.call("stagger.get", json!({})).ok()
+                .and_then(|data| serde_json::from_value::<StaggerSnapshot>(data).ok())
+            {
+                for item in &mut items {
+                    item.stagger = snapshot.state_for(item);
+                }
+            }
+        }
+        Ok(items)
     }
 
     fn set_scheduler(&mut self, instance: &str, start: bool) -> Result<()> {
@@ -175,7 +245,7 @@ impl Connection {
     }
 
     fn set_all(&mut self, start: bool) -> Result<BatchResult> {
-        let instances = self.list()?;
+        let instances = self.schedulers()?;
         let mut failed = Vec::new();
         let mut succeeded = 0;
         for item in instances {
@@ -317,6 +387,57 @@ mod tests {
     }
 
     #[test]
+    fn tray_reads_live_stagger_states_without_changing_scheduler_status() {
+        let (port, worker) = fake_backend(vec![
+            Exchange::success("instances.list", json!({}), json!([
+                {"name":"a","status":"running"}, {"name":"b","status":"running"},
+                {"name":"c","status":"running"}, {"name":"d","status":"running","currentTask":null},
+                {"name":"e","status":"running"}, {"name":"f","status":"stopped"},
+                {"name":"g","status":"running","currentTask":"Tool"}
+            ])),
+            Exchange::success("stagger.get", json!({}), json!({
+                "config":{"enabled":true,"groups":[{"members":["a","b","c","d","f","g"]}]},
+                "queue":[{"name":"a","state":"waiting"},{"name":"b","state":"running"},
+                         {"name":"c","state":"exempt"},{"name":"f","state":"running"},
+                         {"name":"e","state":"waiting"}]
+            })),
+        ]);
+        let mut connection = Connection::open_with_password(port, None).unwrap();
+        let items = connection.list().unwrap();
+        let rows = serde_json::to_value(&items).unwrap();
+        assert_eq!(rows[0]["status"], "running");
+        assert_eq!(rows[0]["stagger"], "waiting");
+        assert_eq!(rows[1]["stagger"], "running");
+        assert_eq!(rows[2]["stagger"], "exempt");
+        assert_eq!(rows[3]["stagger"], "idle");
+        assert_eq!(rows[4]["stagger"], "independent");
+        assert!(rows[5]["stagger"].is_null());
+        assert!(rows[6]["stagger"].is_null());
+        drop(connection);
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn tray_preserves_status_when_stagger_is_disabled_unknown_or_missing() {
+        for result in [Value::Null, json!({"config":{"enabled":false, "groups":[]},"queue":[]}),
+                       json!({"config":{"enabled":true, "groups":[]},"queue":42})] {
+            let mut lookup = Exchange::success("stagger.get", json!({}), result);
+            if lookup.result.is_null() {
+                lookup.error = Some(("METHOD_NOT_FOUND", "unknown method"));
+            }
+            let (port, worker) = fake_backend(vec![
+                Exchange::success("instances.list", json!({}), instance_snapshot()), lookup,
+            ]);
+            let mut connection = Connection::open_with_password(port, None).unwrap();
+            let rows = connection.list().unwrap();
+            assert_eq!(rows[0].status, "running");
+            assert!(rows.iter().all(|item| item.stagger.is_none()));
+            drop(connection);
+            worker.join().unwrap();
+        }
+    }
+
+    #[test]
     fn authenticates_before_listing_and_accepts_plain_json_snapshots() {
         let (port, worker) = fake_backend(vec![
             Exchange::success("auth.login", json!({"password": "fixture-password"}),
@@ -324,7 +445,7 @@ mod tests {
             Exchange::success("instances.list", json!({}), instance_snapshot()),
         ]);
         let mut connection = Connection::open_with_password(port, Some("fixture-password")).unwrap();
-        let items = connection.list().unwrap();
+        let items = connection.schedulers().unwrap();
         assert_eq!(items.len(), 7);
         assert_eq!(items[1].name, "待启动");
         assert_eq!(items[3].status, "updating");
