@@ -12,11 +12,11 @@
 cp .env.example .env
 ```
 
-配置自己的后端地址与实际分支（`main` 仅为示例），并设置访问密码：
+填写可访问的后端仓库地址并设置访问密码。新安装默认选择 `ReDawnUI` 分支，已有 `.env` 中指定的分支优先。
 
 ```dotenv
 ALAS_REPO_URL=https://你的Git服务器/账号/你的Alas仓库.git
-ALAS_REPO_BRANCH=main
+ALAS_REPO_BRANCH=ReDawnUI
 ALAS_AUTO_UPDATE=true
 ALAS_BIND_ADDRESS=127.0.0.1
 ALAS_PORT=22267
@@ -120,6 +120,11 @@ docker compose logs --tail=100 alas
 日志应出现五个模型 `inference: passed` 与“准备完成，启动 ReDawnUI”，HTTP `/healthz` 应成功，再验证浏览器登录、静态资源、ADB 截图、真实截图 OCR 和一个短任务。20 分钟健康启动宽限不是首次启动完成时间保证；白图探针不评价真实识别质量，HTTP 健康不代表设备任务通过。
 
 ## 可选的同机 ReDroid 管理
+
+ALAS 服务和可选控制服务默认随 Docker 启动。希望由错峰调度决定设备何时开机时，请将对应 ReDroid 容器的重启策略设为 `no`，并在部署配置中保持一致。重启策略只管容器开机，ALAS 仍会恢复已启用的调度器。
+
+在网页的「错峰运行」中把实例加入轮换组并指定普通名额。排队或空闲时，ALAS 可以关闭独占的本机 ReDroid。获得名额或执行豁免任务后，调度器按需唤醒它。独立运行沿用各实例自己的待机设置。不要让不同实例共用一个需要自动关机的设备。
+
 
 仅用于与 ALAS 位于同一台 Docker 主机的实例。独立构建包已经包含 `compose.redroid.yaml` 和 `redroid_bridge.py`。如果直接使用仓库中的 amd64 目录，请先从相邻的 linux-arm64 目录将这两个文件复制到 compose.yaml 旁。
 

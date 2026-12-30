@@ -51,6 +51,9 @@ def package(root: Path, arch: str, output: Path, verification: Path | None = Non
         "浏览器默认访问 `http://127.0.0.1:22267`，持久化到 `./data`。"
         "升级前停止容器，备份 `.env` 与完整 `data/`。\n\n"
         "启用自动更新会覆盖后端跟踪文件的本地改动及本地提交，保留未跟踪文件。"
+        "默认分支为 `ReDawnUI`，已有配置按原值使用。主服务随 Docker 启动。\n\n"
+        "如需错峰唤醒和关闭同机 ReDroid，请按 [BUILD.md](BUILD.md) 填写网络及允许控制的容器名，"
+        "启用 `compose.redroid.yaml`，并在网页上配置轮换组。默认不会连接 Docker 控制接口。\n\n"
         "完整用法、镜像导出与验收步骤见 [BUILD.md](BUILD.md)。"
         "当前验证范围见 [VALIDATION.md](VALIDATION.md)"
         + (" 和 [本轮报告](verification/REPORT.md)。\n" if verification else "。\n")

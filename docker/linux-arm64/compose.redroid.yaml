@@ -38,7 +38,7 @@ services:
       timeout: 10s
       start_period: 5s
       retries: 3
-    restart: unless-stopped
+    restart: always
 networks:
   redroid:
     external: true

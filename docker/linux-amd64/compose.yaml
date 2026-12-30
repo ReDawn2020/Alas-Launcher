@@ -14,11 +14,11 @@ services:
       - "${ALAS_BIND_ADDRESS:-127.0.0.1}:${ALAS_PORT:-22267}:22267"
     environment:
       ALAS_REPO_URL: "${ALAS_REPO_URL:-}"
-      ALAS_REPO_BRANCH: "${ALAS_REPO_BRANCH:-}"
+      ALAS_REPO_BRANCH: "${ALAS_REPO_BRANCH:-ReDawnUI}"
       ALAS_AUTO_UPDATE: "${ALAS_AUTO_UPDATE:-true}"
       ALAS_WEBUI_PASSWORD: "${ALAS_WEBUI_PASSWORD:-}"
       TZ: "${TZ:-Asia/Shanghai}"
-    restart: unless-stopped
+    restart: always
     stop_grace_period: 60s
     shm_size: 256mb
     logging:
