@@ -632,29 +632,45 @@ fn update_at(root: &Path, git: &Path, selected: &Repository, cancel: &AtomicBool
         info!("Repository current, skipping checkout");
         return Ok(UpdateOutcome::Current);
     }
-    // 不让强制检出覆盖新加入路径上的个人文件，包括被忽略的文件。
-    if initial != head || dirty {
-        let incoming = local(&["diff", "--name-only", "-z", "--no-renames", "--diff-filter=A", "HEAD", &head, "--"])?;
-        for raw in incoming.stdout.split(|b| *b == 0).filter(|p| !p.is_empty()) {
-            let target = root.join(std::str::from_utf8(raw)?);
-            if target.symlink_metadata().is_ok() || target.ancestors().skip(1).take_while(|p| *p != root)
-                .any(|p| p.is_symlink() || p.is_file()) {
-                bail!("新版本文件与本地路径冲突，已保留原文件。请移走冲突文件后重试。");
+    // 比较暂存区和即将检出的树，避免把已暂存的重命名误判为个人文件。
+    // 只备份将被新版同名文件替代的普通文件，包括被忽略的文件，不加入 Git。
+    let incoming = local(&["diff", "--cached", "-R", "--name-only", "-z", "--no-renames", "--diff-filter=A", &head, "--"])?;
+    let mut copies: Option<tempfile::TempDir> = None;
+    for raw in incoming.stdout.split(|b| *b == 0).filter(|p| !p.is_empty()) {
+        let relative = Path::new(std::str::from_utf8(raw)?);
+        if !relative.components().all(|c| matches!(c, std::path::Component::Normal(_))) {
+            bail!("新版本文件路径无效");
+        }
+        let target = root.join(relative);
+        for parent in target.ancestors().skip(1).take_while(|p| *p != root) {
+            if parent.is_symlink() || parent.is_file() {
+                bail!("新版目录与本地文件或链接冲突，请先移走 {}", parent.display());
             }
         }
+        let meta = match target.symlink_metadata() {
+            Ok(meta) => meta,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error.into()),
+        };
+        if !meta.is_file() {
+            bail!("新版文件与本地目录或链接冲突，请先移走 {}", target.display());
+        }
+        if copies.is_none() {
+            copies = Some(tempfile::Builder::new().prefix("alas-files-").tempdir_in(&git_dir)?);
+        }
+        let file = copies.as_ref().unwrap().path().join(relative);
+        fs::create_dir_all(file.parent().unwrap())?;
+        let mut output = fs::File::create_new(&file)?;
+        if std::io::copy(&mut fs::File::open(&target)?, &mut output)? != meta.len() {
+            bail!("备份期间本地文件发生变化，请重试");
+        }
+        output.sync_all()?;
     }
     let branch_ref = format!("refs/heads/{}", selected.branch);
     let previous = local(&["for-each-ref", "--format=%(objectname)", &branch_ref])?.text();
-    if status.stdout.split(|b| *b == 0).any(|line| line.starts_with(b"D ") || line.starts_with(b"R")) {
-        bail!("有已暂存的删除或重命名操作，请先完成操作或跳过 ALAS 更新。");
-    }
     let backup = |oid: &str| -> Result<()> {
         if !matches!(oid.len(), 40 | 64) || !oid.bytes().all(|b| b.is_ascii_hexdigit()) {
             bail!("无法建立可恢复的本地版本，已停止更新");
-        }
-        let records = local(&["for-each-ref", "--count=20", "--format=%(refname)", "refs/alas-recovery/"])?;
-        if records.text().lines().count() >= 20 {
-            bail!("本地已有 20 个启动器恢复点，请先整理 refs/alas-recovery/ 或关闭启动时更新。");
         }
         let name = format!("refs/alas-recovery/{}-{}", chrono::Utc::now().timestamp_millis(), &oid[..12]);
         local(&["update-ref", &name, oid])?;
@@ -663,13 +679,6 @@ fn update_at(root: &Path, git: &Path, selected: &Repository, cancel: &AtomicBool
     };
     if dirty {
         // 仅对已跟踪内容建本地恢复点，绝不 add 未跟踪文件或将恢复点推送到远端。
-        let paths = local(&["diff", "--name-only", "-z", "HEAD", "--"])?;
-        for raw in paths.stdout.split(|b| *b == 0) {
-            let name = String::from_utf8_lossy(raw).to_lowercase();
-            if name.starts_with("config/") || name.starts_with(".env") || name.ends_with(".pem") || name.ends_with(".key") {
-                bail!("检测到本地敏感配置改动，已停止更新。可在设置中跳过 ALAS 更新。");
-            }
-        }
         let saved = local(&["-c", "user.name=ALAS", "-c", "user.email=launcher@localhost", "stash", "create", "启动器更新前的本地修改"])?.text();
         backup(&saved)?;
     }
@@ -681,6 +690,10 @@ fn update_at(root: &Path, git: &Path, selected: &Repository, cancel: &AtomicBool
     wait_for_git(&git_dir, &selected.branch, cancel)?;
     if local(&["rev-parse", "HEAD"])?.text() != initial {
         bail!("更新期间本地提交发生变化，请重试");
+    }
+    if let Some(copies) = copies {
+        let path = copies.keep();
+        warn!(path = %path.display(), "Saved personal files before repository update");
     }
     checked_git(git, root, &["checkout", "-f", "-B", &selected.branch, &head], cancel, proxy,
         "无法对齐到所选分支，请检查本地文件占用或 Git 状态后重试")?;
@@ -925,14 +938,49 @@ mod tests {
         assert!(update_at(&local, &git(), &selected, &AtomicBool::new(true), None).unwrap_err().downcast_ref::<RepositoryUnavailable>().is_none());
     }
     #[test]
-    fn incoming_untracked_collision_is_preserved() {
+    fn incoming_untracked_collision_is_saved_and_does_not_block_update() {
         let (_temp, source, local) = fixture();
         let selected = Repository { url: source.to_string_lossy().into_owned(), branch: "main".into() };
         fs::write(source.join("user.txt"), "incoming").unwrap();
         commit(&source, "two");
         fs::write(local.join("user.txt"), "local").unwrap();
-        assert!(update_at(&local, &git(), &selected, &AtomicBool::new(false), None).is_err());
-        assert_eq!(fs::read_to_string(local.join("user.txt")).unwrap(), "local");
+        fs::write(local.join(".git/info/exclude"), "user.txt\n").unwrap();
+        assert_eq!(update_at(&local, &git(), &selected, &AtomicBool::new(false), None).unwrap(), UpdateOutcome::Updated);
+        assert_eq!(fs::read_to_string(local.join("user.txt")).unwrap(), "incoming");
+        let saved = fs::read_dir(local.join(".git")).unwrap().flatten()
+            .find(|e| e.file_name().to_string_lossy().starts_with("alas-files-")).unwrap();
+        assert_eq!(fs::read_to_string(saved.path().join("user.txt")).unwrap(), "local");
+    }
+    #[test]
+    fn staged_rename_and_tracked_config_edits_do_not_block_update() {
+        let (_temp, source, local) = fixture();
+        let selected = Repository { url: source.to_string_lossy().into_owned(), branch: "main".into() };
+        fs::create_dir(source.join("config")).unwrap();
+        fs::write(source.join("config/template.yaml"), "original").unwrap();
+        commit(&source, "two");
+        update_at(&local, &git(), &selected, &AtomicBool::new(false), None).unwrap();
+        cmd(&local, &["mv", "tracked.txt", "renamed.txt"]);
+        fs::write(local.join("config/template.yaml"), "local").unwrap();
+        fs::write(source.join("renamed.txt"), "new").unwrap();
+        commit(&source, "three");
+        assert_eq!(update_at(&local, &git(), &selected, &AtomicBool::new(false), None).unwrap(), UpdateOutcome::Updated);
+        assert_eq!(fs::read_to_string(local.join("tracked.txt")).unwrap(), "three");
+        assert_eq!(fs::read_to_string(local.join("renamed.txt")).unwrap(), "new");
+        let saved = cmd(&local, &["for-each-ref", "--format=%(refname)", "refs/alas-recovery/"]);
+        assert_eq!(cmd(&local, &["show", &format!("{saved}:config/template.yaml")]), "local");
+        assert_eq!(cmd(&local, &["show", &format!("{saved}^2:renamed.txt")]), "two");
+    }
+    #[test]
+    fn twenty_recovery_points_and_same_head_edits_do_not_block_alignment() {
+        let (_temp, source, local) = fixture();
+        let selected = Repository { url: source.to_string_lossy().into_owned(), branch: "main".into() };
+        for i in 0..20 { cmd(&local, &["update-ref", &format!("refs/alas-recovery/{i}"), "HEAD"]); }
+        fs::write(local.join("tracked.txt"), "edited").unwrap();
+        update_at(&local, &git(), &selected, &AtomicBool::new(false), None).unwrap();
+        assert_eq!(fs::read_to_string(local.join("tracked.txt")).unwrap(), "one");
+        assert_eq!(cmd(&local, &["for-each-ref", "--format=%(refname)", "refs/alas-recovery/"]).lines().count(), 21);
+        commit(&source, "two");
+        assert_eq!(update_at(&local, &git(), &selected, &AtomicBool::new(false), None).unwrap(), UpdateOutcome::Updated);
     }
     #[test]
     fn untracked_files_do_not_block_update_and_are_preserved() {
