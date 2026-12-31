@@ -57,12 +57,17 @@ class DockerPackageTests(unittest.TestCase):
                 self.assertEqual(env["ALAS_BIND_ADDRESS"], "127.0.0.1")
                 self.assertNotIn("REDROID_NAMES", env)
                 self.assertIn(b"restart: always", entries["compose.yaml"])
-                self.assertIn(b"restart: always", entries["compose.redroid.yaml"])
+                overlay = entries["compose.redroid.yaml"]
+                for required in (b"REDROID_NETWORK:", b"REDROID_NAMES:", b"/var/run/docker.sock",
+                                 b"/run/alas-redroid/docker.sock", b"create_host_path: false"):
+                    self.assertIn(required, overlay)
+                for removed in (b"redroid-control", b"healthcheck", b"depends_on", b"redroid_bridge"):
+                    self.assertNotIn(removed, overlay)
                 self.assertIn(("platform: linux/" + arch).encode(), entries["compose.yaml"])
                 self.assertIn(b"context: .\n", entries["compose.yaml"])
                 self.assertNotIn(b"../linux-arm64", entries["compose.yaml"])
-                self.assertIn("redroid_bridge.py", entries)
-                self.assertIn(b"redroid-control:", entries["compose.redroid.yaml"])
+                self.assertNotIn("redroid_bridge.py", entries)
+                self.assertNotIn(b"alas-redroid/control.sock", entries["container.py"])
                 self.assertNotIn(b"docker.sock", entries["compose.yaml"])
                 for name, data in entries.items():
                     self.assertNotIn(b"PRIVATE TEST SENTINEL", data, name)
