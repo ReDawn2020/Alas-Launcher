@@ -122,7 +122,9 @@ class RuntimeFingerprintTests(RuntimeTestCase):
 
     def test_image_runtime_contract_and_probe_changes_invalidate_environment(self):
         original = self.fingerprint()
-        for name in ("runtime.json", "container.py", "probe_runtime.py"):
+        (self.image / "container.py").write_text("# log changes only")
+        self.assertEqual(self.fingerprint(), original)
+        for name in ("runtime.json", "probe_runtime.py"):
             with self.subTest(file=name):
                 path = self.image / name
                 before = path.read_bytes()

@@ -233,7 +233,9 @@ def runtime_fingerprint(root):
             digest.update(b"1" + len(content).to_bytes(8, "big") + content)
         else:
             digest.update(b"0")
-    for name in ("runtime.json", "container.py", "probe_runtime.py"):
+    # 入口日志和启动参数不改变依赖。更改安装策略时显式升级契约。
+    digest.update(b"uv-sync-locked-no-dev-no-default-groups-v1")
+    for name in ("runtime.json", "probe_runtime.py"):
         digest.update(name.encode() + b"\0" + (HERE / name).read_bytes())
     for value in (Path(sys.executable).resolve().as_posix(), sys.version, platform.machine()):
         digest.update(b"\0" + value.encode())
