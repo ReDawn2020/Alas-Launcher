@@ -602,34 +602,95 @@ fn update_at(root: &Path, git: &Path, selected: &Repository, cancel: &AtomicBool
     }
     if selected.url.is_empty() || selected.branch.is_empty() { return Ok(UpdateOutcome::SkippedNoRepository); }
     validate_url(&selected.url)?; validate_branch(&selected.branch)?;
-    let initial = checked_git(git, root, &["rev-parse", "HEAD"], cancel, proxy, "无法读取当前提交")?.text();
-    // 与上游 deploy.git 一致：更新前清掉上次异常中断残留的 Git 锁文件。
-    remove_stale_locks(root, &selected.branch);
+    let top = checked_git(git, root, &["rev-parse", "--show-toplevel"], cancel, None, "无法确认仓库根目录")?.text();
+    if !crate::setup::same_path(&fs::canonicalize(root)?, &fs::canonicalize(top)?) {
+        bail!("安装目录位于另一个 Git 仓库内，已停止更新。请选择独立的 ALAS 仓库。");
+    }
+    let git_dir = PathBuf::from(checked_git(git, root, &["rev-parse", "--absolute-git-dir"], cancel, None, "无法确认 Git 目录")?.text());
+    wait_for_git(&git_dir, &selected.branch, cancel)?;
+    let started = Instant::now();
     let fetched = run_git(git, root, &["-c", "fetch.recurseSubmodules=false", "fetch", "--no-tags", "--no-recurse-submodules", "--", &selected.url, &selected.branch], cancel, proxy)?;
     if !fetched.success() { bail!("获取所选仓库分支失败，现有文件未改动；请检查网络、分支及 Git 登录状态"); }
-    let head = checked_git(git, root, &["rev-parse", "FETCH_HEAD"], cancel, proxy, "未取得有效远端提交")?.text();
-    // 等价 deploy.git 的 reset --hard：只重写仓库跟踪的文件，未跟踪文件原样保留，
-    // 不执行 git clean，也不会改写 origin。游离 HEAD 与旧分支会在这一步被对齐。
-    checked_git(git, root, &["checkout", "-f", "-B", &selected.branch, "FETCH_HEAD"], cancel, proxy,
+    info!(elapsed_ms = started.elapsed().as_millis() as u64, "Repository fetch completed");
+    let aligned = Instant::now();
+    wait_for_git(&git_dir, &selected.branch, cancel)?;
+    let local = |args: &[&str]| checked_git(git, root, args, cancel, None, "无法确认本地代码状态，已停止更新");
+    let initial = local(&["rev-parse", "HEAD"])?.text();
+    let head = local(&["rev-parse", "--verify", "FETCH_HEAD^{commit}"])?.text();
+    let status = local(&["--no-optional-locks", "status", "--porcelain=v1", "-z", "--untracked-files=no"])?;
+    let dirty = !status.stdout.is_empty();
+    if !dirty && initial == head && local(&["branch", "--show-current"])?.text() == selected.branch {
+        info!("Repository current, skipping checkout");
+        return Ok(UpdateOutcome::Current);
+    }
+    // 不让强制检出覆盖新加入路径上的个人文件，包括被忽略的文件。
+    if initial != head || dirty {
+        let incoming = local(&["diff", "--name-only", "-z", "--no-renames", "--diff-filter=A", "HEAD", &head, "--"])?;
+        for raw in incoming.stdout.split(|b| *b == 0).filter(|p| !p.is_empty()) {
+            let target = root.join(std::str::from_utf8(raw)?);
+            if target.symlink_metadata().is_ok() || target.ancestors().skip(1).take_while(|p| *p != root)
+                .any(|p| p.is_symlink() || p.is_file()) {
+                bail!("新版本文件与本地路径冲突，已保留原文件。请移走冲突文件后重试。");
+            }
+        }
+    }
+    let branch_ref = format!("refs/heads/{}", selected.branch);
+    let previous = local(&["for-each-ref", "--format=%(objectname)", &branch_ref])?.text();
+    if status.stdout.split(|b| *b == 0).any(|line| line.starts_with(b"D ") || line.starts_with(b"R")) {
+        bail!("有已暂存的删除或重命名操作，请先完成操作或跳过 ALAS 更新。");
+    }
+    let backup = |oid: &str| -> Result<()> {
+        if !matches!(oid.len(), 40 | 64) || !oid.bytes().all(|b| b.is_ascii_hexdigit()) {
+            bail!("无法建立可恢复的本地版本，已停止更新");
+        }
+        let records = local(&["for-each-ref", "--count=20", "--format=%(refname)", "refs/alas-recovery/"])?;
+        if records.text().lines().count() >= 20 {
+            bail!("本地已有 20 个启动器恢复点，请先整理 refs/alas-recovery/ 或关闭启动时更新。");
+        }
+        let name = format!("refs/alas-recovery/{}-{}", chrono::Utc::now().timestamp_millis(), &oid[..12]);
+        local(&["update-ref", &name, oid])?;
+        info!(reference = %name, "Saved local recovery point");
+        Ok(())
+    };
+    if dirty {
+        // 仅对已跟踪内容建本地恢复点，绝不 add 未跟踪文件或将恢复点推送到远端。
+        let paths = local(&["diff", "--name-only", "-z", "HEAD", "--"])?;
+        for raw in paths.stdout.split(|b| *b == 0) {
+            let name = String::from_utf8_lossy(raw).to_lowercase();
+            if name.starts_with("config/") || name.starts_with(".env") || name.ends_with(".pem") || name.ends_with(".key") {
+                bail!("检测到本地敏感配置改动，已停止更新。可在设置中跳过 ALAS 更新。");
+            }
+        }
+        let saved = local(&["-c", "user.name=ALAS", "-c", "user.email=launcher@localhost", "stash", "create", "启动器更新前的本地修改"])?.text();
+        backup(&saved)?;
+    }
+    for oid in std::iter::once(&initial).chain((previous != initial).then_some(&previous)) {
+        if oid.is_empty() || *oid == head { continue; }
+        let ancestor = run_git(git, root, &["merge-base", "--is-ancestor", oid, &head], cancel, None)?;
+        if !ancestor.success() { backup(oid)?; }
+    }
+    wait_for_git(&git_dir, &selected.branch, cancel)?;
+    if local(&["rev-parse", "HEAD"])?.text() != initial {
+        bail!("更新期间本地提交发生变化，请重试");
+    }
+    checked_git(git, root, &["checkout", "-f", "-B", &selected.branch, &head], cancel, proxy,
         "无法对齐到所选分支，请检查本地文件占用或 Git 状态后重试")?;
-    info!("Repository aligned to the selected branch without cleaning untracked files");
+    info!(elapsed_ms = aligned.elapsed().as_millis() as u64, "Repository aligned to the selected branch without cleaning untracked files");
     Ok(if initial == head { UpdateOutcome::Current } else { UpdateOutcome::Updated })
 }
 
-/// 删除上次异常中断遗留的 Git 锁文件，对应上游 deploy.git 的固定清理步骤。
-/// 只处理已知锁路径，且仅删除普通文件，不跟随链接。
-fn remove_stale_locks(root: &Path, branch: &str) {
-    let mut paths = vec![root.join(".git/index.lock"), root.join(".git/HEAD.lock")];
-    if validate_branch(branch).is_ok() {
-        paths.push(root.join(".git/refs/heads").join(format!("{branch}.lock")));
+fn wait_for_git(dir: &Path, branch: &str, cancel: &AtomicBool) -> Result<()> {
+    let common = fs::read_to_string(dir.join("commondir")).map(|p| dir.join(p.trim())).unwrap_or_else(|_| dir.to_owned());
+    let paths = [dir.join("index.lock"), dir.join("HEAD.lock"), dir.join("MERGE_HEAD"), dir.join("CHERRY_PICK_HEAD"),
+        dir.join("rebase-apply"), dir.join("rebase-merge"), dir.join("REVERT_HEAD"), common.join("packed-refs.lock"),
+        common.join("refs/heads").join(format!("{branch}.lock"))];
+    let start = Instant::now();
+    while let Some(path) = paths.iter().find(|p| p.symlink_metadata().is_ok()) {
+        ensure_not_cancelled(cancel)?;
+        if start.elapsed() >= Duration::from_secs(2) { bail!("Git 操作尚未完成，已保留 {}。请确认其他 Git 任务结束后重试。", path.display()); }
+        thread::sleep(Duration::from_millis(100));
     }
-    for path in paths {
-        if !fs::symlink_metadata(&path).is_ok_and(|metadata| metadata.is_file()) { continue; }
-        match fs::remove_file(&path) {
-            Ok(()) => info!("Removed stale Git lock {path:?}"),
-            Err(error) => warn!("Failed to remove stale Git lock {path:?}: {error}"),
-        }
-    }
+    Ok(())
 }
 
 struct GitOutput { status: ExitStatus, stdout: Vec<u8> }
@@ -654,16 +715,17 @@ fn run_git(git: &Path, root: &Path, args: &[&str], cancel: &AtomicBool, proxy: O
     let mut child = TaskChild::spawn(&mut command).map_err(|_| anyhow!("无法运行 Git"))?;
     let stdout = child.take_stdout().ok_or_else(|| anyhow!("无法读取 Git 状态"))?;
     let (sender, receiver) = mpsc::sync_channel(1);
-    thread::spawn(move || { let mut data = Vec::new(); let result = stdout.take(2 * 1024 * 1024).read_to_end(&mut data).map(|_| data); let _ = sender.send(result); });
+    thread::spawn(move || { let mut data = Vec::new(); let result = stdout.take(2 * 1024 * 1024 + 1).read_to_end(&mut data).map(|_| data); let _ = sender.send(result); });
     let deadline = Instant::now() + Duration::from_secs(5 * 60);
     loop {
         ensure_not_cancelled(cancel)?;
         if let Some(status) = child.try_wait().map_err(|_| anyhow!("无法读取 Git 进程状态"))? {
-            let stdout = receiver.recv_timeout(Duration::from_secs(2)).ok().and_then(|v| v.ok()).unwrap_or_default();
+            let stdout = receiver.recv_timeout(Duration::from_secs(2)).map_err(|_| anyhow!("读取 Git 输出超时"))??;
+            if stdout.len() > 2 * 1024 * 1024 { bail!("Git 返回的文件列表过大，已停止更新"); }
             return Ok(GitOutput { status, stdout });
         }
         if Instant::now() >= deadline { bail!("Git 操作超时，已停止任务；现有文件未被执行强制对齐"); }
-        thread::sleep(Duration::from_millis(50));
+        thread::sleep(Duration::from_millis(15));
     }
 }
 
@@ -828,6 +890,29 @@ mod tests {
         assert!(deploy_selection(temp.path()).is_none());
     }
     #[test]
+    fn active_git_lock_and_nested_repo_are_never_overwritten() {
+        let (_temp, source, local) = fixture();
+        let selected = Repository { url: source.to_string_lossy().into_owned(), branch: "main".into() };
+        let lock = local.join(".git/index.lock");
+        fs::write(&lock, "active").unwrap();
+        assert!(update_at(&local, &git(), &selected, &AtomicBool::new(false), None).is_err());
+        assert_eq!(fs::read_to_string(&lock).unwrap(), "active");
+        fs::remove_file(lock).unwrap();
+        let nested = local.join("nested");
+        fs::create_dir(&nested).unwrap();
+        assert!(update_at(&nested, &git(), &selected, &AtomicBool::new(false), None).is_err());
+    }
+    #[test]
+    fn incoming_untracked_collision_is_preserved() {
+        let (_temp, source, local) = fixture();
+        let selected = Repository { url: source.to_string_lossy().into_owned(), branch: "main".into() };
+        fs::write(source.join("user.txt"), "incoming").unwrap();
+        commit(&source, "two");
+        fs::write(local.join("user.txt"), "local").unwrap();
+        assert!(update_at(&local, &git(), &selected, &AtomicBool::new(false), None).is_err());
+        assert_eq!(fs::read_to_string(local.join("user.txt")).unwrap(), "local");
+    }
+    #[test]
     fn untracked_files_do_not_block_update_and_are_preserved() {
         let (_temp, source, local) = fixture();
         fs::write(local.join("user-notes.txt"), "mine").unwrap();
@@ -848,6 +933,8 @@ mod tests {
         let selected = Repository { url: source.to_string_lossy().into_owned(), branch: "main".into() };
         assert_eq!(update_at(&local, &git(), &selected, &AtomicBool::new(false), None).unwrap(), UpdateOutcome::Updated);
         assert_eq!(fs::read_to_string(local.join("tracked.txt")).unwrap(), "two");
+        let backup = cmd(&local, &["for-each-ref", "--format=%(refname)", "refs/alas-recovery/"]);
+        assert_eq!(cmd(&local, &["show", &format!("{backup}:tracked.txt")]), "my changes");
     }
     #[test]
     fn changed_source_fast_forwards_without_replacing_origin() {
