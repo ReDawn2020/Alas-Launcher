@@ -479,11 +479,9 @@ impl Launcher {
         let controller = self.clone();
         thread::spawn(move || {
             let result = (|| {
-                if let Err(error) = crate::process_conflict::terminate_port_owners(controller.port, &cancel) {
-                    warn!(port = controller.port, "Automatic cleanup of startup port owner failed: {error:#}");
-                    return Err(error);
-                }
                 crate::backend::wait_for_previous_cleanup(&cancel)?;
+                crate::backend::kill_processes_using_port(controller.port, &cancel)?;
+                info!(port = controller.port, "Startup port checked");
                 let environment = setup_azurpilot_repo(
                     |u| controller.publish(task, u),
                     cancel.clone(),

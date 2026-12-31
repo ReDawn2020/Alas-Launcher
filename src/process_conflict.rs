@@ -19,6 +19,8 @@ pub(crate) struct ConflictProcess {
     pub name: String,
     pub reason: String,
     pub allowed: bool,
+    #[serde(skip)]
+    identity: Option<(u16, u64, Option<u64>)>,
 }
 
 #[derive(Clone, Debug)]
@@ -27,6 +29,7 @@ struct Candidate {
     name: String,
     reason: String,
     allowed: bool,
+    identity: (u16, u64, Option<u64>),
 }
 
 #[derive(Clone, Debug)]
@@ -34,7 +37,6 @@ struct ProcessIdentity {
     pid: u32,
     name: String,
     start: u64,
-    #[cfg(windows)]
     created: Option<u64>,
 }
 
@@ -55,6 +57,7 @@ pub(crate) fn inspect(port: u16) -> Result<Vec<ConflictProcess>> {
             name: process.name.clone(),
             reason: rust_i18n::t!("launcher.conflict_reason_port", port = port).to_string(),
             allowed,
+            identity: (port, process.start, process.created),
         });
     }
 
@@ -68,45 +71,9 @@ pub(crate) fn inspect(port: u16) -> Result<Vec<ConflictProcess>> {
             name: candidate.name,
             reason: candidate.reason,
             allowed: candidate.allowed,
+            identity: Some(candidate.identity),
         })
         .collect())
-}
-
-/// 自动回收恰好占用启动器 WebUI TCP 端口的进程。用户明确要求启动时直接清理，
-/// 因此不再要求 GUI 二次确认；仍重新核对端口归属、PID 创建时间，并拒绝系统关键进程。
-pub(crate) fn terminate_port_owners(port: u16, cancel: &std::sync::atomic::AtomicBool) -> Result<Vec<u32>> {
-    let mut terminated = Vec::new();
-    for pid in pids_using_tcp_port(port)? {
-        crate::launcher::ensure_not_cancelled(cancel)?;
-        if pid == 0 || pid == std::process::id() || pid <= 4 {
-            bail!(rust_i18n::t!("launcher.kill_unsafe").to_string());
-        }
-        let Some(process) = read_process_identity(pid) else {
-            bail!(rust_i18n::t!("launcher.kill_unsafe").to_string());
-        };
-        if is_protected_listener(&process) {
-            bail!(rust_i18n::t!("launcher.kill_unsafe").to_string());
-        }
-        if !pids_using_tcp_port(port)?.contains(&pid) {
-            continue;
-        }
-        if terminate_identity(&process)? {
-            terminated.push(pid);
-        }
-    }
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-    loop {
-        crate::launcher::ensure_not_cancelled(cancel)?;
-        let remaining = pids_using_tcp_port(port)?;
-        if remaining.is_empty() {
-            info!(port, terminated = ?terminated, "Automatically terminated startup port owners");
-            return Ok(terminated);
-        }
-        if std::time::Instant::now() >= deadline {
-            bail!("port {port} is still occupied by process(es): {remaining:?}");
-        }
-        std::thread::sleep(std::time::Duration::from_millis(100));
-    }
 }
 
 fn is_protected_listener(process: &ProcessIdentity) -> bool {
@@ -126,7 +93,12 @@ pub(crate) fn terminate(confirmed: &[ConflictProcess]) -> Result<Vec<u32>> {
         let Some(process) = read_process_identity(item.pid) else {
             continue;
         };
-        if process.name != item.name || !allowed_now(&process) {
+        let Some((port, start, created)) = item.identity else {
+            bail!(rust_i18n::t!("launcher.kill_changed").to_string());
+        };
+        if process.name != item.name || !allowed_now(&process)
+            || process.start != start || process.created != created
+            || (cfg!(windows) && created.is_none()) || !pids_using_tcp_port(port)?.contains(&item.pid) {
             warn!(pid = item.pid, "Refused to terminate changed or unverified process");
             bail!(rust_i18n::t!("launcher.kill_changed").to_string());
         }
@@ -155,11 +127,12 @@ fn read_process_identity(pid: u32) -> Option<ProcessIdentity> {
     }
     #[cfg(windows)]
     let created = windows_process_created(pid);
+    #[cfg(not(windows))]
+    let created = None;
     Some(ProcessIdentity {
         pid,
         name: process.name().to_string_lossy().into_owned(),
         start: process.start_time(),
-        #[cfg(windows)]
         created,
     })
 }
@@ -292,6 +265,7 @@ mod tests {
             pid: std::process::id(),
             name: "self".into(),
             reason: "".into(),
+            identity: None,
             allowed: true,
         };
         assert!(terminate(&[invalid]).is_err());
@@ -299,18 +273,18 @@ mod tests {
             pid: u32::MAX,
             name: "other".into(),
             reason: "".into(),
+            identity: None,
             allowed: false,
         };
         assert!(terminate(&[blocked]).is_err());
     }
 
     #[test]
-    fn automatic_cleanup_allows_port_owners_but_protects_windows_core_processes() {
+    fn manual_confirmation_protects_windows_core_processes() {
         let user_process = ProcessIdentity {
             pid: 42,
             name: "SomeService.exe".into(),
             start: 1,
-            #[cfg(windows)]
             created: None,
         };
         assert!(allowed_now(&user_process));

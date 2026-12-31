@@ -395,7 +395,7 @@ impl ManagedBackend {
 const PORT_RELEASE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// 只回收本安装已结束会话的运行时监听者；无法确认的端口一律报占用。
-fn kill_processes_using_port(port: u16, cancel: &AtomicBool) -> Result<()> {
+pub(crate) fn kill_processes_using_port(port: u16, cancel: &AtomicBool) -> Result<()> {
     let data = crate::repository::data_dir();
     let key = crate::repository::repository_key(&azurpilot_repo_dir());
     kill_processes_using_port_for_install(port, cancel, &data, &key)
