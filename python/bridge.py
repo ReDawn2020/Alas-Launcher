@@ -641,6 +641,18 @@ class BridgeApplication:
             except (UnicodeError, ValueError):
                 await self._http(send, 400)
                 return
+            # 确认首页由本次启动的后端返回。此标识只用于进程区分，不用于授权。
+            ready_id = os.environ.get("AP_READY_ID")
+            if (ready_id and scope.get("path") == "/" and not raw_query
+                    and _local_context(scope) is not None):
+                async def ready_send(message):
+                    if message.get("type") == "http.response.start":
+                        headers = list(message.get("headers", ()))
+                        headers.append((b"x-alas-session", ready_id.encode("ascii")))
+                        message = dict(message, headers=headers)
+                    await send(message)
+                await self.app(scope, receive, ready_send)
+                return
             if any(key == "launcherTicket" for key, _ in pairs):
                 await self._ticket(scope, send, pairs)
                 return
@@ -763,7 +775,7 @@ class _PatchFinder(importlib.abc.MetaPathFinder):
 
 
 _CHILD_PRIVATE_ENV = {
-    "AP_SKIP_REPOSITORY_UPDATE", "AP_LAUNCHER_PID", "ALAS_LAUNCHER_PID", "AP_LAUNCHER_START", "ALAS_LAUNCHER_START",
+    "AP_READY_ID", "AP_SKIP_REPOSITORY_UPDATE", "AP_LAUNCHER_PID", "ALAS_LAUNCHER_PID", "AP_LAUNCHER_START", "ALAS_LAUNCHER_START",
     "AP_LAUNCHER_INSTALL", "ALAS_LAUNCHER_INSTALL", "AP_LAUNCHER_REPOSITORY", "ALAS_LAUNCHER_REPOSITORY",
     "AP_LAUNCHER_SESSION", "ALAS_LAUNCHER_SESSION", "AP_WEBUI_TRUST_SECRET", "ALAS_WEBUI_TRUST_SECRET",
     "AP_LAUNCHER_JOB_BREAKAWAY", "ALAS_LAUNCHER_JOB_BREAKAWAY", "AP_BRIDGE_PORT", "AP_BRIDGE_GUI",

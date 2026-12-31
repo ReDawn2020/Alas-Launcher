@@ -509,6 +509,7 @@ impl Launcher {
                 crate::backend::wait_for_previous_cleanup(&cancel)?;
                 crate::backend::kill_processes_using_port(controller.port, &cancel)?;
                 info!(port = controller.port, "Startup port checked");
+                let started = Instant::now();
                 let settings = controller.app.state::<Arc<crate::settings::Store>>().get();
                 let offline = offline_task.is_some();
                 let skip = offline || controller.skip_update || settings.skip_repository_update;
@@ -536,6 +537,7 @@ impl Launcher {
                     model.view.backend_running = true;
                     model.view.connection_error = None;
                 }
+                info!(elapsed_ms = started.elapsed().as_millis() as u64, offline, skip, "ALAS startup to backend readiness");
                 controller.start_session(task);
                 let store = controller.app.state::<Arc<crate::settings::Store>>();
                 if let Err(error) = store.flush_language(controller.port) {

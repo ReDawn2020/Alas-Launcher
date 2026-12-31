@@ -568,6 +568,10 @@ pub(crate) fn webui_page_ready(port: u16, stop: &AtomicBool) -> bool {
 }
 
 fn webui_page_ready_with_timeout(port: u16, stop: &AtomicBool, budget: Duration) -> bool {
+    probe_html(port, stop, budget, None)
+}
+
+pub(crate) fn probe_html(port: u16, stop: &AtomicBool, budget: Duration, session: Option<&str>) -> bool {
     use std::sync::atomic::Ordering;
     (|| -> std::io::Result<bool> {
         let deadline = std::time::Instant::now() + budget;
@@ -595,6 +599,11 @@ fn webui_page_ready_with_timeout(port: u16, stop: &AtomicBool, budget: Duration)
         let Ok(headers) = std::str::from_utf8(&headers[..end]) else { return Ok(false); };
         let mut lines = headers.split("\r\n");
         if !matches!(lines.next().unwrap_or("").split_whitespace().take(2).collect::<Vec<_>>().as_slice(), ["HTTP/1.1" | "HTTP/1.0", "200"]) { return Ok(false); }
+        if let Some(expected) = session {
+            if !lines.clone().filter_map(|line| line.split_once(':')).any(|(key, value)| {
+                key.eq_ignore_ascii_case("x-alas-session") && value.trim() == expected
+            }) { return Ok(false); }
+        }
         Ok(lines.filter_map(|line| line.split_once(':')).any(|(key, value)| {
             key.eq_ignore_ascii_case("content-type")
                 && value.trim().split(';').next().is_some_and(|value| value.trim().eq_ignore_ascii_case("text/html"))
@@ -1027,6 +1036,21 @@ mod tests {
         }
     }
 
+    #[test]
+    fn startup_readiness_requires_the_current_session() {
+        for (id, ok) in [("current", true), ("old", false)] {
+            let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let server = std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut request = [0u8; 512];
+                let _ = stream.read(&mut request).unwrap();
+                write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nX-Alas-Session: {id}\r\n\r\n").unwrap();
+            });
+            assert_eq!(probe_html(port, &AtomicBool::new(false), Duration::from_secs(2), Some("current")), ok);
+            server.join().unwrap();
+        }
+    }
     #[test]
     fn http_readiness_requires_successful_html_and_never_follows_redirects() {
         for (response, expected) in [

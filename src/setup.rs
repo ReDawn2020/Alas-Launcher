@@ -131,6 +131,7 @@ fn isolate_python_child_environment_for(command: &mut Command, root: &Path, pyth
     if crate::uv_runtime::is_project(root) {
         let environment = python.parent().and_then(Path::parent).unwrap_or(private);
         crate::uv_runtime::configure_python_child(command, environment);
+        enable_private_bytecode(command, environment);
     }
     let mut paths = Vec::new();
     if let Some(parent) = python.parent() {
@@ -150,7 +151,7 @@ pub(crate) fn run_status_command(command: &mut Command, cancel: &AtomicBool) -> 
         ensure_not_cancelled(cancel)?;
         if let Some(status) = child.try_wait()? { return Ok(status); }
         if Instant::now() >= deadline { bail!("安装步骤超时，环境已保留，可以重试"); }
-        thread::sleep(Duration::from_millis(100));
+        thread::sleep(Duration::from_millis(25));
     }
 }
 fn checked(command: &mut Command, cancel: &AtomicBool, message: &str) -> Result<()> {
@@ -171,7 +172,7 @@ pub(crate) fn capture(command: &mut Command, cancel: &AtomicBool, timeout: Durat
             return Ok(if status.success() { receiver.recv_timeout(Duration::from_secs(2)).ok() } else { None });
         }
         if Instant::now() >= deadline { return Ok(None); }
-        thread::sleep(Duration::from_millis(100));
+        thread::sleep(Duration::from_millis(25));
     }
 }
 fn legacy(root: &Path) -> bool {
@@ -185,11 +186,18 @@ names=['uvicorn','starlette','numpy','pydantic','av','cv2','scipy','PIL','adbuti
 names += [n for n in ['onnxruntime','rapidocr','ncnn'] if importlib.util.find_spec(n) is not None]
 [importlib.import_module(n) for n in names]
 print(json.dumps({'version':list(sys.version_info[:3])}))"#;
+fn enable_private_bytecode(command: &mut Command, environment: &Path) {
+    command.env_remove("PYTHONDONTWRITEBYTECODE").env("PYTHONPYCACHEPREFIX", environment.join(".alas-pycache"));
+}
+
 fn usable_python(path: &Path, root: &Path, cancel: &AtomicBool) -> Result<bool> {
     let project = crate::uv_runtime::is_project(root);
     let mut command = Command::new(path);
-    command.args(["-B", "-c", if project { PROJECT_PROBE } else { LEGACY_PROBE }]).current_dir(root)
-        .env_remove("PYTHONHOME").env_remove("PYTHONPATH").env("PYTHONNOUSERSITE", "1").env("PYTHONDONTWRITEBYTECODE", "1");
+    if let Some(environment) = path.parent().and_then(Path::parent).filter(|p| project && p.join("pyvenv.cfg").is_file()) {
+        enable_private_bytecode(&mut command, environment);
+    } else { command.arg("-B"); }
+    command.args(["-c", if project { PROJECT_PROBE } else { LEGACY_PROBE }]).current_dir(root)
+        .env_remove("PYTHONHOME").env_remove("PYTHONPATH").env("PYTHONNOUSERSITE", "1");
     let output = match capture(&mut command, cancel, Duration::from_secs(90)) { Ok(Some(output)) => output, Ok(None) => return Ok(false), Err(error) => { ensure_not_cancelled(cancel)?; warn!("Python candidate could not be probed: {error}"); return Ok(false); } };
     let Some(value) = String::from_utf8_lossy(&output).lines().rev().find_map(|line| serde_json::from_str::<Value>(line).ok()) else { return Ok(false); };
     // uv 项目到达此处前必须已完成 locked sync；它验证完整的补丁版本范围。
@@ -232,8 +240,12 @@ fn prepare_python(root: &Path, sources: &Preferences, cancel: Arc<AtomicBool>, p
         let environment = crate::uv_runtime::environment(&private_root_for(root), &fingerprint);
         let usage = preparation.use_environment_cancellable(environment.file_name().and_then(|name| name.to_str()).ok_or_else(|| anyhow!("missing environment name"))?, &cancel)?;
         progress(SplashUpdate::loading(rust_i18n::t!("setup.preparing_env"), rust_i18n::t!("setup.uv_parsing"), 45));
+        let started = Instant::now();
         let python = crate::uv_runtime::prepare(root, &private_root_for(root), &fingerprint, &usage, sources, cancel.clone(), force)?;
+        info!(elapsed_ms = started.elapsed().as_millis() as u64, "Locked environment checked");
+        let probe = Instant::now();
         if !usable_python(&python, root, &cancel)? { bail!(rust_i18n::t!("uv_runtime.probe_failed").to_string()); }
+        info!(elapsed_ms = probe.elapsed().as_millis() as u64, "Python native imports checked");
         save_python(python.clone(), root)?;
         info!("Prepared a locked private uv project environment");
         return Ok(PreparedPython { path: python, usage: Some(usage) });
@@ -547,7 +559,9 @@ pub fn setup_azurpilot_repo(mut progress: impl FnMut(SplashUpdate), cancel: Arc<
         );
     }
     let prepared = prepare_python(&root, &settings.sources, cancel.clone(), &mut progress, false)?;
+    let frontend_started = Instant::now();
     prepare_frontend(&prepared.path, settings, cancel.clone(), &mut progress, repository_updated)?;
+    info!(elapsed_ms = frontend_started.elapsed().as_millis() as u64, "Frontend ready");
     progress(SplashUpdate::loading(rust_i18n::t!("setup.finishing"), rust_i18n::t!("setup.ready_to_launch"), 94));
     Ok(prepared.usage)
 }

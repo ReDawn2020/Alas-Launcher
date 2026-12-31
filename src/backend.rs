@@ -292,6 +292,8 @@ impl ManagedBackend {
         command.arg("-u").arg(bridge).args(config.args());
         command.current_dir(azurpilot_repo_dir());
         command.env("AP_BRIDGE_PORT", config.port.to_string());
+        let ready_id = format!("{:032x}", rand::random::<u128>());
+        command.env("AP_READY_ID", &ready_id);
         command.env("AP_SKIP_REPOSITORY_UPDATE", if skip_repository_update { "1" } else { "0" });
         // 同时注入 AP / ALAS 的归属标记与信任密钥，兼容新旧 Python 后端。
         let session = crate::runtime_ownership::Session::create(&crate::repository::data_dir(), &crate::repository::repository_key(&azurpilot_repo_dir()))?;
@@ -309,22 +311,33 @@ impl ManagedBackend {
         let child = BackendChild::spawn(&mut command)?;
         let mut res = Self { child: Some(child), environment, cleanup_processes: None, cleanup_session: Some(session) };
 
-        // 就绪判定：对 127.0.0.1:{port} 的 TCP 三次握手成功即认为 WebUI 可用。
+        // ReDawnUI 需要来自本次桥接会话的 HTML 首页。旧版与 TLS 保留原握手兼容。
+        let check_html = config.ssl_cert.is_none() && config.ssl_key.is_none()
+            && azurpilot_repo_dir().join("module/api/app.py").is_file()
+            && std::fs::read_to_string(azurpilot_repo_dir().join("gui.py"))
+                .is_ok_and(|text| text.contains("module.api.app:app"));
         let address = format!("127.0.0.1:{}", config.port).parse().unwrap();
         let start_time = std::time::Instant::now();
         // 每 100 毫秒探测一次；探测间隔同时决定了感知子进程退出的最大延迟。
         while start_time.elapsed() < BACKEND_STARTUP_TIMEOUT {
             crate::launcher::ensure_not_cancelled(cancel)?;
-            if TcpStream::connect_timeout(&address, Duration::from_millis(100)).is_ok() {
-                return Ok(res);
-            }
+            let attempt = std::time::Instant::now();
+            let ready = if check_html {
+                crate::environment_cleanup::probe_html(config.port, cancel, Duration::from_millis(300), Some(&ready_id))
+            } else {
+                TcpStream::connect_timeout(&address, Duration::from_millis(100)).is_ok()
+            };
             // 端口未就绪但子进程已退出时立即报错，避免傻等满超时。
             if let Some(child) = res.child.as_mut() {
                 if let Some(status) = child.try_wait()? {
                     return Err(backend_exit_error(config, &status));
                 }
             }
-            sleep(Duration::from_millis(100));
+            if ready {
+                tracing::info!(elapsed_ms = start_time.elapsed().as_millis() as u64, check_html, "Backend ready");
+                return Ok(res);
+            }
+            sleep(Duration::from_millis(100).saturating_sub(attempt.elapsed()));
         }
         // 超时路径：先回收刚拉起的子进程，再向上报告超时，保证不留孤儿进程。
         res.terminate().map_err(|error| {

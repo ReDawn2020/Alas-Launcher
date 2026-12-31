@@ -484,6 +484,23 @@ class V1Tests(unittest.TestCase):
 
 
 class BootstrapTests(unittest.TestCase):
+    def test_ready_id_on_direct_local_homepage_only(self):
+        from unittest.mock import patch
+        async def app(request, receive, send):
+            await send({"type": "http.response.start", "status": 200, "headers": []})
+        async def run(remote):
+            messages = []
+            async def send(message):
+                messages.append(message)
+            request = scope("http", path="/")
+            if remote:
+                request["client"] = ("192.0.2.1", 12345)
+            await bridge.BridgeApplication(app, SECRET)(request, None, send)
+            return dict(messages[0]["headers"])
+        with patch.dict(os.environ, AP_READY_ID="current"):
+            self.assertEqual(asyncio.run(run(False))[b"x-alas-session"], b"current")
+            self.assertNotIn(b"x-alas-session", asyncio.run(run(True)))
+
     def test_skip_repository_update_is_scoped_to_one_application(self):
         from unittest.mock import patch
         calls = []

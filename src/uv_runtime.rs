@@ -251,8 +251,17 @@ pub(crate) fn prepare(root: &Path, private: &Path, fingerprint: &str, usage: &cr
     let environment = components::secure_target(private, &name)?;
     fs::create_dir_all(private)?;
     usage.ensure_modifiable()?;
-    preserve_unusable_environment(private, &name, &cancel, force)?;
     let preferred = env::var_os("ALAS_PYTHON").map(PathBuf::from);
+    if !force && preferred.is_none() && python(&environment).is_file() && base_home_exists(&environment)? {
+        let mut check = sync_command(&uv, root, &environment, &components::tools_dir(), sources, None, Some(&python(&environment)));
+        check.args(["--offline", "--check", "--no-python-downloads"]);
+        if crate::setup::run_status_command(&mut check, &cancel)?.success() {
+            info!("Reusing verified private environment after locked offline check");
+            return Ok(python(&environment));
+        }
+        ensure_not_cancelled(&cancel)?;
+    }
+    preserve_unusable_environment(private, &name, &cancel, force)?;
     let tools = components::tools_dir();
     // 每次启动都做 locked sync，才能让 uv 拒绝范围外的已有解释器和过期锁文件。
     // 失败或取消留下私有环境与缓存；不删除或修改 toolkit/仓库 .venv。
