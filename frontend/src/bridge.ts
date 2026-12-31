@@ -155,10 +155,10 @@ export async function command<T = void>(
       platform: "windows",
       repositoryConfigured: true,
     } as T;
-  if (name === "launcher_snapshot") return simulated as T;
+  if (name === "launcher_snapshot") return { ...simulated } as T;
   if (name === "launcher_start" || name === "launcher_start_offline")
     simulated = {
-      ...simulated,
+      ...simulated, task_id: simulated.task_id + 1,
       phase: "starting",
       error: null, can_start_offline: false,
       operation: "start",
@@ -218,7 +218,7 @@ export async function subscribe(
   };
   const unlisten = preview
     ? () => {
-        previewListener = undefined;
+        if (previewListener === receive) previewListener = undefined;
       }
     : await listen<Snapshot>("launcher://state", (e) => receive(e.payload));
   if (preview) previewListener = receive;
