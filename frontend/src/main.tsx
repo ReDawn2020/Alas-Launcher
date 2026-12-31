@@ -1,4 +1,4 @@
-import { StrictMode, useEffect, useState, type ReactNode } from "react";
+import { StrictMode, useEffect, useMemo, useState, type ReactNode } from "react";
 import { createRoot } from "react-dom/client";
 import { FluentProvider } from "@fluentui/react-components";
 import { App } from "./App";
@@ -58,7 +58,7 @@ function FluentShell({ children }: { children: ReactNode | ((light: boolean) => 
       window.removeEventListener("focus", refresh);
     };
   }, []);
-  const theme = makeTheme(accent, light);
+  const theme = useMemo(() => makeTheme(accent, light), [accent, light]);
   useEffect(() => {
     document.documentElement.style.setProperty(
       "--accent",

@@ -2,7 +2,7 @@
 // WinUI 3 / Fluent 2 look via official @fluentui/react-components; layout
 // tokens (Mica backdrop, hero ramp, spacing) stay in launcher.module.css.
 // One primary action per state, all state logic identical to before.
-import { useEffect, useMemo, useRef, useState, type ComponentType } from "react";
+import { lazy, Suspense, useEffect, useMemo, useRef, useState, type ComponentType } from "react";
 import { Button, Spinner } from "@fluentui/react-components";
 import { convertFileSrc } from "@tauri-apps/api/core";
 import {
@@ -30,11 +30,13 @@ import { acceptSnapshot, busy, displayPhase, type ConflictProcess, type Context,
 const TIP_KEYS: Key[] = Array.from({ length: 2 }, (_, index) => `tip_${index}` as Key);
 const TIP_INTERVAL_MS = 2000;
 import { Confirm } from "./Confirm";
-import { ErrorDialog } from "./ErrorDialog";
-import { SettingsDialog } from "./SettingsDialog";
+
 import background from "../../bg/bg.mp4";
 import backgroundPoster from "../../bg/loading.webp";
 import styles from "./launcher.module.css";
+
+const ErrorDialog = lazy(() => import("./ErrorDialog").then(m => ({ default: m.ErrorDialog })));
+const SettingsDialog = lazy(() => import("./SettingsDialog").then(m => ({ default: m.SettingsDialog })));
 
 const mainIcons: Record<string, ComponentType> = {
   launcher_start: Play16Filled,
@@ -177,9 +179,13 @@ export function App({ defaultAccentColor = "#4cc2ff" }: { defaultAccentColor?: s
         void element.play().catch(() => {});
       }
     };
-    sync();
+    // 先呈现静态背景与启动入口，首屏绘制后才允许解码视频。
+    const first = requestAnimationFrame(() => { second = requestAnimationFrame(sync); });
+    let second = 0;
     document.addEventListener("visibilitychange", sync);
     return () => {
+      cancelAnimationFrame(first);
+      cancelAnimationFrame(second);
       document.removeEventListener("visibilitychange", sync);
       element?.pause();
     };
@@ -372,7 +378,7 @@ export function App({ defaultAccentColor = "#4cc2ff" }: { defaultAccentColor?: s
           className={styles.background}
           src={videoSrc}
           poster={posterSrc}
-          preload="auto"
+          preload="none"
           loop
           playsInline
           aria-hidden="true"
@@ -671,6 +677,7 @@ export function App({ defaultAccentColor = "#4cc2ff" }: { defaultAccentColor?: s
           onConfirm={() => void killConflicts()}
         />
       )}
+      <Suspense fallback={null}>
       {shownError && errorDialogOpen && (
         <ErrorDialog
           title={state?.can_start_offline ? t("err_git_fetch") : errorTitle}
@@ -780,6 +787,7 @@ export function App({ defaultAccentColor = "#4cc2ff" }: { defaultAccentColor?: s
           onClose={() => setSettingsOpen(false)}
         />
       )}
+      </Suspense>
     </div>
   );
 }

@@ -69,6 +69,10 @@ fn set_webview_visible(window: &WebviewWindow, visible: bool) {
         // 在失焦事件中同步可见性时不应有重新激活原生窗口的副作用。
         window.with_webview(move |webview| {
             // SAFETY: with_webview 将闭包调度到 WebView2 所属的 UI 线程。
+            let mut current = Default::default();
+            if unsafe { webview.controller().IsVisible(&mut current) }.is_ok() && current.as_bool() == visible {
+                return;
+            }
             if let Err(error) = unsafe { webview.controller().SetIsVisible(visible) } {
                 warn!(
                     label,

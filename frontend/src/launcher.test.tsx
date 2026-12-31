@@ -396,9 +396,9 @@ describe("background media", () => {
     expect(video()).toHaveProperty("muted", true);
     expect(video()).toHaveProperty("loop", true);
     expect(video()).toHaveProperty("playsInline", true);
-    expect(video()).toHaveProperty("preload", "auto");
+    expect(video()).toHaveProperty("preload", "none");
     expect(video().hasAttribute("autoplay")).toBe(false);
-    expect(HTMLMediaElement.prototype.play).toHaveBeenCalled();
+    await waitFor(() => expect(HTMLMediaElement.prototype.play).toHaveBeenCalled());
     expect(document.querySelector("audio")).toBeNull();
   });
   it("restores audio and disabled video, then applies both switches without reloading the video", async () => {
@@ -414,6 +414,7 @@ describe("background media", () => {
     fireEvent.click(disabled);
     await waitFor(() => expect(video()).toHaveProperty("muted", false));
     const element = video();
+    await waitFor(() => expect(element.play).toHaveBeenCalled());
     const source = element.src;
     vi.mocked(element.pause).mockClear();
     vi.mocked(element.play).mockClear();
@@ -613,7 +614,7 @@ describe("background media", () => {
     expect(motionSwitch).toHaveProperty("checked", false);
     expect(screen.queryByText(pausedHint)).toBeNull();
     expect(video().src).toContain(encodeURIComponent("C:/backgrounds/motion.mp4"));
-    expect(play).toHaveBeenCalled();
+    await waitFor(() => expect(play).toHaveBeenCalled());
     play.mockClear();
     pause.mockClear();
     act(() => { hidden = true; document.dispatchEvent(new Event("visibilitychange")); });
@@ -636,7 +637,7 @@ describe("background media", () => {
     fireEvent.click(motionSwitch);
     await waitFor(() => expect(document.documentElement.classList.contains("reduced-motion")).toBe(false));
     await waitFor(() => expect(screen.queryByText(pausedHint)).toBeNull());
-    expect(play).toHaveBeenCalled();
+    await waitFor(() => expect(play).toHaveBeenCalled());
     pause.mockClear();
     cleanup();
     expect(pause).toHaveBeenCalled();
