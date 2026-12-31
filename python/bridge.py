@@ -724,6 +724,11 @@ def _patch_app(module):
     def create_app(*args, **kwargs):
         global _current_state
         app = original(*args, **kwargs)
+        # 只影响此应用实例，保留用户的 deploy.yaml 和手动更新功能。
+        if os.environ.get("AP_SKIP_REPOSITORY_UPDATE") == "1":
+            updates = getattr(getattr(app, "state", None), "updates", None)
+            if callable(getattr(updates, "start_scheduler", None)):
+                updates.start_scheduler = lambda: None
         bridge = BridgeApplication(app, _secret_from_environment())
         _current_state = bridge.state
         return bridge
@@ -758,7 +763,7 @@ class _PatchFinder(importlib.abc.MetaPathFinder):
 
 
 _CHILD_PRIVATE_ENV = {
-    "AP_LAUNCHER_PID", "ALAS_LAUNCHER_PID", "AP_LAUNCHER_START", "ALAS_LAUNCHER_START",
+    "AP_SKIP_REPOSITORY_UPDATE", "AP_LAUNCHER_PID", "ALAS_LAUNCHER_PID", "AP_LAUNCHER_START", "ALAS_LAUNCHER_START",
     "AP_LAUNCHER_INSTALL", "ALAS_LAUNCHER_INSTALL", "AP_LAUNCHER_REPOSITORY", "ALAS_LAUNCHER_REPOSITORY",
     "AP_LAUNCHER_SESSION", "ALAS_LAUNCHER_SESSION", "AP_WEBUI_TRUST_SECRET", "ALAS_WEBUI_TRUST_SECRET",
     "AP_LAUNCHER_JOB_BREAKAWAY", "ALAS_LAUNCHER_JOB_BREAKAWAY", "AP_BRIDGE_PORT", "AP_BRIDGE_GUI",

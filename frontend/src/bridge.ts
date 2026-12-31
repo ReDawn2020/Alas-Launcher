@@ -58,6 +58,7 @@ if (preview && scenario) {
       progress: "starting",
       repair: "repairing",
       error: "error",
+      offline: "error",
       running: "running",
     } as Record<string, Phase>
   )[scenario];
@@ -75,7 +76,8 @@ if (preview && scenario) {
       can_cancel: phase === "starting" || phase === "repairing",
       update_version: null,
       update_notes: null,
-      error:
+      can_start_offline: scenario === "offline",
+      error: scenario === "offline" ? "无法获取仓库代码。请检查网络、代理、仓库地址、分支和访问权限。" :
         phase === "error"
           ? "Failed to connect to the local service.\nConnection refused: 127.0.0.1:22267"
           : null,
@@ -154,10 +156,11 @@ export async function command<T = void>(
       repositoryConfigured: true,
     } as T;
   if (name === "launcher_snapshot") return simulated as T;
-  if (name === "launcher_start")
+  if (name === "launcher_start" || name === "launcher_start_offline")
     simulated = {
       ...simulated,
       phase: "starting",
+      error: null, can_start_offline: false,
       operation: "start",
       can_start: false,
       can_deploy: false,

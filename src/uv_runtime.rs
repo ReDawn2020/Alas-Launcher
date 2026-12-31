@@ -62,7 +62,7 @@ fn extract_binary(archive: &Path, output: &Path, cancel: &AtomicBool) -> Result<
     components::set_executable(output)
 }
 
-pub(crate) fn ensure_uv(sources: &Preferences, cancel: Arc<AtomicBool>) -> Result<PathBuf> {
+fn ensure_uv(sources: &Preferences, cancel: Arc<AtomicBool>, offline: bool) -> Result<PathBuf> {
     ensure_not_cancelled(&cancel)?;
     let package = package(env::consts::OS, env::consts::ARCH)?;
     let root = components::secure_target(&components::tools_dir(), &format!("tools/uv/{UV_VERSION}"))?;
@@ -73,6 +73,7 @@ pub(crate) fn ensure_uv(sources: &Preferences, cancel: Arc<AtomicBool>) -> Resul
     let archive = components::secure_target(&root, "uv.whl")?;
     let valid_archive = archive.is_file()
         && format!("{:x}", Sha256::digest(fs::read(&archive)?)) == package.digest;
+    if !valid_archive && offline { bail!(rust_i18n::t!("launcher.offline_incomplete").to_string()); }
     if !valid_archive {
         let mut downloaded = false;
         for url in package_urls(&package, sources) {
@@ -86,6 +87,12 @@ pub(crate) fn ensure_uv(sources: &Preferences, cancel: Arc<AtomicBool>) -> Resul
             ensure_not_cancelled(&cancel)?;
         }
         if !downloaded { bail!(rust_i18n::t!("uv_runtime.download_failed").to_string()); }
+    }
+    // 经固定摘要的 0.13.5 wheel 解出的 Windows x64 文件。命中时免解压、写盘和二次读取。
+    if cfg!(all(windows, target_arch = "x86_64")) && UV_VERSION == "0.13.5"
+        && target.is_file() && target.metadata()?.len() == 31_899_952
+        && format!("{:x}", Sha256::digest(fs::read(&target)?)) == "f45d1cb9d9140ca6d3f4005fdfc0ebeccf849fd04d1dc85804155cb923f1597b" {
+        return Ok(target);
     }
     let temporary = tempfile::NamedTempFile::new_in(&root)?;
     extract_binary(&archive, temporary.path(), &cancel)?;
@@ -226,9 +233,20 @@ fn preserve_unusable_environment(private: &Path, name: &str, cancel: &AtomicBool
     Ok(Some(backup))
 }
 
+pub(crate) fn check_cached(root: &Path, private: &Path, sources: &Preferences, cancel: Arc<AtomicBool>) -> Result<()> {
+    let env = environment(private, &fingerprint(root));
+    let uv = ensure_uv(sources, cancel.clone(), true)?;
+    let mut command = sync_command(&uv, root, &env, &components::tools_dir(), sources, None, Some(&python(&env)));
+    command.args(["--offline", "--check", "--no-python-downloads"]);
+    if !crate::setup::run_status_command(&mut command, &cancel)?.success() {
+        bail!(rust_i18n::t!("launcher.offline_incomplete").to_string());
+    }
+    Ok(())
+}
+
 pub(crate) fn prepare(root: &Path, private: &Path, fingerprint: &str, usage: &crate::environment_cleanup::EnvironmentUse, sources: &Preferences,
     cancel: Arc<AtomicBool>, force: bool) -> Result<PathBuf> {
-    let uv = ensure_uv(sources, cancel.clone())?;
+    let uv = ensure_uv(sources, cancel.clone(), false)?;
     let name = format!("uv-{}", &fingerprint[..20]);
     let environment = components::secure_target(private, &name)?;
     fs::create_dir_all(private)?;

@@ -87,6 +87,7 @@ pub(crate) struct Snapshot {
     /// 启动或运行时的端口占用进程，供首页冲突对话框展示与用户确认。
     pub conflict: Option<Vec<crate::process_conflict::ConflictProcess>>,
     pub can_start: bool,
+    pub can_start_offline: bool,
     pub can_deploy: bool,
     pub can_repair: bool,
     pub can_stop: bool,
@@ -127,6 +128,7 @@ impl Model {
                 message: None,
                 conflict: None,
                 can_start: false,
+                can_start_offline: false,
                 can_deploy: false,
                 can_repair: false,
                 can_stop: false,
@@ -148,6 +150,7 @@ impl Model {
         let free = !self.active && !self.exiting;
         let ready = free && !view.backend_running;
         view.can_start = ready && !view.deployment_required;
+        view.can_start_offline &= view.can_start && view.phase == Phase::Error && view.operation == Some(Operation::Start);
         view.can_deploy = ready && view.deployment_required;
         view.can_repair = ready;
         view.can_stop = free && view.backend_running;
@@ -189,6 +192,9 @@ impl Model {
             Operation::Repair => Phase::Repairing,
         };
         self.view.operation = Some(operation);
+        self.view.can_start_offline = false;
+        self.view.error_hint = None;
+        self.view.crash = None;
         self.view.progress = None;
         self.view.error = None;
         self.view.error_code = None;
@@ -199,6 +205,13 @@ impl Model {
         }
         self.touch();
         Ok((self.view.task_id, self.cancel.clone()))
+    }
+
+    fn begin_start(&mut self, offline_task: Option<u64>) -> Result<(u64, Arc<AtomicBool>)> {
+        if let Some(id) = offline_task {
+            if id != self.view.task_id || !self.snapshot().can_start_offline { bail!(t!("launcher.busy")); }
+        }
+        self.begin(Operation::Start)
     }
 
     fn accepts(&self, task: u64) -> bool {
@@ -394,6 +407,8 @@ impl Launcher {
 
     fn finish(&self, task: u64, result: Result<()>) {
         let failed = result.is_err();
+        let unavailable = result.as_ref().is_err_and(|error| error.is::<crate::repository::RepositoryUnavailable>());
+        let offline = unavailable && setup::offline_ready();
         let conflicts = result
             .as_ref()
             .err()
@@ -402,8 +417,13 @@ impl Launcher {
         let deployment_required =
             crate::components::deployment_required(&setup::azurpilot_repo_dir());
         self.change(|m| {
+            if m.view.task_id != task { return; }
             m.view.deployment_required = deployment_required;
             m.finish(task, result);
+            if unavailable && !m.cancel.load(Ordering::SeqCst) {
+                m.view.can_start_offline = offline;
+                m.view.error_hint = (!offline).then(|| t!("launcher.offline_incomplete").to_string());
+            }
             if let Some(conflicts) = conflicts {
                 m.view.conflict = Some(conflicts);
             }
@@ -468,28 +488,34 @@ impl Launcher {
         Ok(())
     }
 
-    fn start(self: &Arc<Self>) -> Result<()> {
+    fn start(self: &Arc<Self>) -> Result<()> { self.start_with_mode(None) }
+
+    fn start_with_mode(self: &Arc<Self>, offline_task: Option<u64>) -> Result<()> {
         let deployment_required =
             crate::components::deployment_required(&setup::azurpilot_repo_dir());
         self.change(|model| {
             model.view.deployment_required = deployment_required;
             model.touch();
         });
-        let (task, cancel) = self.begin(Operation::Start)?;
+        let (task, cancel) = {
+            let mut model = self.lock_model();
+            let result = model.begin_start(offline_task)?;
+            self.changed.notify_all();
+            result
+        };
         let controller = self.clone();
         thread::spawn(move || {
             let result = (|| {
                 crate::backend::wait_for_previous_cleanup(&cancel)?;
                 crate::backend::kill_processes_using_port(controller.port, &cancel)?;
                 info!(port = controller.port, "Startup port checked");
+                let settings = controller.app.state::<Arc<crate::settings::Store>>().get();
+                let offline = offline_task.is_some();
+                let skip = offline || controller.skip_update || settings.skip_repository_update;
                 let environment = setup_azurpilot_repo(
                     |u| controller.publish(task, u),
                     cancel.clone(),
-                    controller.skip_update,
-                    &controller
-                        .app
-                        .state::<Arc<crate::settings::Store>>()
-                        .get(),
+                    skip, offline, &settings,
                 )?;
                 ensure_not_cancelled(&cancel)?;
                 let mut config =
@@ -499,7 +525,7 @@ impl Launcher {
                     task,
                     SplashUpdate::loading(t!("splash.starting"), t!("splash.starting_backend"), 97),
                 );
-                let backend = ManagedBackend::new_cancellable(&config, &cancel, environment)?;
+                let backend = ManagedBackend::new_cancellable(&config, &cancel, environment, skip)?;
                 // Prevent cancellation racing with adoption of a newly spawned backend.
                 {
                     let mut model = controller.model.lock().unwrap();
@@ -1154,6 +1180,11 @@ macro_rules! action_command {
         }
     };
 }
+#[tauri::command]
+fn launcher_start_offline(window: WebviewWindow, controller: State<'_, Arc<Launcher>>, task_id: u64) -> Result<(), String> {
+    authorize(&window, true)?;
+    controller.start_with_mode(Some(task_id)).map_err(|error| format!("{error:#}"))
+}
 action_command!(launcher_start, start);
 action_command!(launcher_deploy, deploy);
 action_command!(launcher_stop, stop);
@@ -1412,7 +1443,7 @@ pub(crate) fn run() -> Result<()> {
             else { let _ = show_launcher_home(app); }
         }))
         .invoke_handler(tauri::generate_handler![
-            launcher_context, launcher_snapshot, launcher_start, launcher_deploy, launcher_stop, launcher_repair,
+            launcher_context, launcher_snapshot, launcher_start, launcher_start_offline, launcher_deploy, launcher_stop, launcher_repair,
             repository_get, repository_set, repository_directory_get, repository_directory_set, repository_directory_pick,
             launcher_restart,
             launcher_update_check, launcher_update_apply, launcher_open_webui, launcher_show_home,
@@ -1448,7 +1479,9 @@ pub(crate) fn run() -> Result<()> {
             }
             create_tray(app)?;
             controller.dispatch();
-            crate::self_update::spawn_check(app.handle().clone(), allow_for_update.clone());
+            if !settings_store.get().skip_launcher_check {
+                crate::self_update::spawn_check(app.handle().clone(), allow_for_update.clone());
+            }
             if !minimized { show_launcher_home(app.handle())?; }
             if preview_deploy {
                 controller.change(|model| { model.view.update_checked = true; model.view.deployment_required = true; model.touch(); });
@@ -1660,6 +1693,21 @@ mod tests {
         m.view.update_checked = true;
         m.view.deployment_required = false;
         m
+    }
+    #[test]
+    fn offline_retry_is_single_use_and_bound_to_failed_task() {
+        let mut m = ready();
+        assert!(m.begin_start(Some(0)).is_err());
+        let (id, _) = m.begin_start(None).unwrap();
+        m.finish(id, Err(crate::repository::RepositoryUnavailable.into()));
+        m.view.can_start_offline = true;
+        assert!(m.begin_start(Some(id - 1)).is_err());
+        let (next, _) = m.begin_start(Some(id)).unwrap();
+        assert!(!m.snapshot().can_start_offline);
+        assert!(m.begin_start(Some(id)).is_err());
+        m.finish(next, Err(anyhow!("local runtime missing")));
+        assert!(m.begin_start(Some(next)).is_err());
+        assert!(m.begin_start(None).is_ok());
     }
     #[test]
     fn tasks_are_mutually_exclusive_and_running_repair_is_forbidden() {

@@ -141,6 +141,9 @@ export function SettingsDialog({
   cancelLabel,
   launchOnStartupLabel,
   autoStartServiceLabel,
+  skipRepositoryLabel,
+  skipRepositoryHint,
+  skipLauncherLabel,
   buildFrontendLabel,
   buildFrontendHint,
   keepWebviewOnTrayLabel,
@@ -210,6 +213,9 @@ export function SettingsDialog({
   cancelLabel: string;
   launchOnStartupLabel: string;
   autoStartServiceLabel: string;
+  skipRepositoryLabel: string;
+  skipRepositoryHint: string;
+  skipLauncherLabel: string;
   buildFrontendLabel: string;
   buildFrontendHint: string;
   keepWebviewOnTrayLabel: string;
@@ -548,6 +554,11 @@ export function SettingsDialog({
                   {updateInfo && !updateInfo.configured ? ` · ${updateNotConfiguredLabel}` : ""}
                   {updateInfo?.configured && !updateInfo.available ? ` · ${updateUpToDateLabel}` : ""}
                 </p>
+                <SettingCard icon={Globe16Regular} title={skipLauncherLabel}>
+                  <Switch aria-label={skipLauncherLabel} disabled={saving || updateBusy}
+                    checked={settings.skipLauncherCheck}
+                    onChange={(_e, data) => void update({ skipLauncherCheck: data.checked })} />
+                </SettingCard>
                 {updateInfo?.notes && <p className={styles.repositoryHint}>{updateInfo.notes}</p>}
                 <div className={styles.repositoryActions}>
                   <Button type="button" size="small" disabled={updateBusy || saving} onClick={() => void checkLauncherUpdate()}>
@@ -729,6 +740,12 @@ export function SettingsDialog({
                     }} />
                 </SettingCard>
                 <div className={styles.settingsGroupTitle}>{startupGroupLabel}</div>
+                <SettingCard icon={Code16Regular} title={skipRepositoryLabel}>
+                  <Switch aria-label={skipRepositoryLabel} aria-describedby="skip-repo-hint" disabled={saving}
+                    checked={settings.skipRepositoryUpdate}
+                    onChange={(_e, data) => void update({ skipRepositoryUpdate: data.checked })} />
+                </SettingCard>
+                <p id="skip-repo-hint" className={styles.repositoryHint}>{skipRepositoryHint}</p>
                 <SettingCard icon={Code16Regular} title={buildFrontendLabel}>
                   <Switch aria-label={buildFrontendLabel} aria-describedby="build-frontend-hint" disabled={saving}
                     checked={settings.buildFrontend}

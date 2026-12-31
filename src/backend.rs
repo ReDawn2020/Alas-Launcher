@@ -281,6 +281,7 @@ impl ManagedBackend {
         config: &WebuiLaunchConfig,
         cancel: &std::sync::atomic::AtomicBool,
         environment: Option<crate::environment_cleanup::EnvironmentUse>,
+        skip_repository_update: bool,
     ) -> Result<Self> {
         crate::launcher::ensure_not_cancelled(cancel)?;
         kill_processes_using_port(config.port, cancel)?;
@@ -291,6 +292,7 @@ impl ManagedBackend {
         command.arg("-u").arg(bridge).args(config.args());
         command.current_dir(azurpilot_repo_dir());
         command.env("AP_BRIDGE_PORT", config.port.to_string());
+        command.env("AP_SKIP_REPOSITORY_UPDATE", if skip_repository_update { "1" } else { "0" });
         // 同时注入 AP / ALAS 的归属标记与信任密钥，兼容新旧 Python 后端。
         let session = crate::runtime_ownership::Session::create(&crate::repository::data_dir(), &crate::repository::repository_key(&azurpilot_repo_dir()))?;
         backend_env::configure(&mut command, std::process::id(), launcher_trust_secret());

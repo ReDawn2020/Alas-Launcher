@@ -25,6 +25,7 @@ import { useInstantDialog } from "./useInstantDialog";
 export function ErrorDialog({
   title,
   advice,
+  offline,
   log,
   hint,
   downloadLabel,
@@ -35,6 +36,7 @@ export function ErrorDialog({
 }: {
   title: string;
   advice?: string;
+  offline?: { label: string; pending: boolean; onClick: () => void };
   log: string;
   hint: string;
   downloadLabel: string;
@@ -124,7 +126,7 @@ export function ErrorDialog({
               )}
             </DialogContent>
           </div>
-          <DialogActions className={`${styles.messageBoxFooter} ${styles.messageBoxFooterEqual}`}>
+          <DialogActions className={`${styles.messageBoxFooter} ${offline ? styles.offlineFooter : styles.messageBoxFooterEqual}`}>
             <Button
               className={styles.messageBoxBtn}
               icon={<ArrowDownload16Regular />}
@@ -134,13 +136,19 @@ export function ErrorDialog({
               {downloadLabel}
             </Button>
             <Button
-              appearance="primary"
-              className={styles.messageBoxPrimaryBtn}
+              appearance={offline ? "secondary" : "primary"}
+              className={offline ? styles.messageBoxBtn : styles.messageBoxPrimaryBtn}
               onClick={onClose}
               disabled={saving}
             >
               {closeLabel}
             </Button>
+            {offline && (
+              <Button appearance="primary" className={styles.messageBoxPrimaryBtn}
+                disabled={saving || offline.pending} onClick={offline.onClick}>
+                {offline.label}
+              </Button>
+            )}
           </DialogActions>
         </DialogBody>
       </DialogSurface>

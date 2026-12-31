@@ -55,6 +55,7 @@ export interface Snapshot {
   message: string | null;
   conflict: ConflictProcess[] | null;
   can_start: boolean;
+  can_start_offline?: boolean;
   can_deploy: boolean;
   can_repair: boolean;
   can_stop: boolean;
@@ -72,6 +73,8 @@ export interface Context {
 export interface LauncherSettings {
   launchOnStartup: boolean;
   autoStartService: boolean;
+  skipRepositoryUpdate: boolean;
+  skipLauncherCheck: boolean;
   buildFrontend: boolean;
   keepWebviewOnTray: boolean;
   reducedMotion: boolean;

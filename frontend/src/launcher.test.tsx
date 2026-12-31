@@ -154,6 +154,36 @@ describe("launcher settings", () => {
     fireEvent.click(screen.getByRole("switch", { name: "Start the service on launch" }));
     await waitFor(() => expect(bridge.command).toHaveBeenCalledWith("settings_set", { settings: { ...media, autoStartService: true } }));
   });
+  it("keeps repository and launcher update preferences independent across restarts", async () => {
+    mockSettings();
+    await mount();
+    await openSettings();
+    const repo = () => screen.getByRole("switch", { name: "Skip ALAS updates on startup" });
+    const self = () => screen.getByRole("switch", { name: "Skip launcher update checks on startup" });
+    expect(repo()).toHaveProperty("checked", false);
+    fireEvent.click(repo());
+    await waitFor(() => expect(repo()).toHaveProperty("checked", true));
+    expect(self()).toHaveProperty("checked", false);
+    fireEvent.click(self());
+    await waitFor(() => expect(self()).toHaveProperty("checked", true));
+    cleanup();
+    await mount();
+    await openSettings();
+    expect(repo()).toHaveProperty("checked", true);
+    expect(self()).toHaveProperty("checked", true);
+    expect(bridge.command.mock.calls.some(([name]) => name === "launcher_start")).toBe(false);
+  });
+  it("launches offline only for an eligible repository failure without persisting anything", async () => {
+    await mount();
+    await send({ phase: "error", operation: "start", error: "Git fetch failed", can_start_offline: true });
+    const button = await screen.findByRole("button", { name: "Start offline once" });
+    expect(screen.getByText(/this launch only/i)).toBeTruthy();
+    fireEvent.click(button);
+    await waitFor(() => expect(bridge.command).toHaveBeenCalledWith("launcher_start_offline", { taskId: 1 }));
+    expect(bridge.command.mock.calls.some(([name]) => name === "settings_set")).toBe(false);
+    await send({ sequence: 3, task_id: 2, phase: "error", operation: "start", error: "local file error" });
+    expect(screen.queryByRole("button", { name: "Start offline once" })).toBeNull();
+  });
   it("defaults to the bundled frontend and saves local builds without starting a task", async () => {
     mockSettings(resolveSettings({ preventSleep: true }));
     await mount();

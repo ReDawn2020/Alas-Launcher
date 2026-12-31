@@ -595,6 +595,20 @@ body {
   flex: 1 1 0 !important;
   min-width: 0 !important;
 }
+.offlineFooter {
+  flex-wrap: wrap !important;
+  justify-content: flex-end !important;
+}
+.offlineFooter > button {
+  flex: 1 1 auto;
+  white-space: normal !important;
+  height: auto !important;
+  overflow-wrap: anywhere;
+}
+.errorMessageBoxSurface .messageBoxContent {
+  min-height: 0;
+  overflow-y: auto;
+}
 .messageBoxFooterEnd {
   justify-content: flex-end !important;
 }

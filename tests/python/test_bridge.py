@@ -484,6 +484,20 @@ class V1Tests(unittest.TestCase):
 
 
 class BootstrapTests(unittest.TestCase):
+    def test_skip_repository_update_is_scoped_to_one_application(self):
+        from unittest.mock import patch
+        calls = []
+        def create():
+            service = types.SimpleNamespace(start_scheduler=lambda: calls.append("started"))
+            return types.SimpleNamespace(state=types.SimpleNamespace(updates=service))
+        module = types.SimpleNamespace(create_app=create)
+        with patch.object(bridge, "_current_state", None):
+            bridge._patch_app(module)
+            for flag in ("1", "0"):
+                with patch.dict(os.environ, AP_SKIP_REPOSITORY_UPDATE=flag):
+                    module.create_app().app.state.updates.start_scheduler()
+        self.assertEqual(calls, ["started"])
+
     def test_notification_hook_preserves_onepush_behavior_and_does_not_touch_config(self):
         old_state = bridge._current_state
         calls = []

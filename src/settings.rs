@@ -11,6 +11,8 @@ use tracing::{info, warn};
 pub struct Settings {
     pub launch_on_startup: bool,
     pub auto_start_service: bool,
+    pub skip_repository_update: bool,
+    pub skip_launcher_check: bool,
     pub build_frontend: bool,
     pub keep_webview_on_tray: bool,
     pub reduced_motion: bool,
@@ -37,6 +39,8 @@ impl Default for Settings {
         Self {
             launch_on_startup: false,
             auto_start_service: false,
+            skip_repository_update: false,
+            skip_launcher_check: false,
             build_frontend: false,
             keep_webview_on_tray: false,
             reduced_motion: false,
@@ -99,6 +103,8 @@ impl Store {
         Settings {
             launch_on_startup: boolean("launchOnStartup"),
             auto_start_service: boolean("autoStartService"),
+            skip_repository_update: boolean("skipRepositoryUpdate"),
+            skip_launcher_check: boolean("skipLauncherCheck"),
             build_frontend: boolean("buildFrontend"),
             keep_webview_on_tray: boolean("keepWebviewOnTray"),
             reduced_motion: boolean("reducedMotion"),
@@ -141,6 +147,8 @@ impl Store {
         for (key, value) in [
             ("launchOnStartup", settings.launch_on_startup),
             ("autoStartService", settings.auto_start_service),
+            ("skipRepositoryUpdate", settings.skip_repository_update),
+            ("skipLauncherCheck", settings.skip_launcher_check),
             ("buildFrontend", settings.build_frontend),
             ("keepWebviewOnTray", settings.keep_webview_on_tray),
             ("reducedMotion", settings.reduced_motion),
@@ -433,7 +441,7 @@ mod tests {
                 "customBackgroundImage": "existing.png"
             })).unwrap(),
         ] {
-            assert!(!settings.build_frontend);
+            assert!(!settings.skip_repository_update && !settings.skip_launcher_check && !settings.build_frontend);
             assert!(!settings.audio_enabled);
             assert!(!settings.disable_background_video);
             assert!(settings.system_notifications);
@@ -447,6 +455,8 @@ mod tests {
         let mut settings = store.get();
         settings.launch_on_startup = true;
         settings.auto_start_service = true;
+        settings.skip_repository_update = true;
+        settings.skip_launcher_check = true;
         settings.build_frontend = true;
         settings.keep_webview_on_tray = true;
         settings.reduced_motion = true;
@@ -480,6 +490,8 @@ mod tests {
         // 关闭代理只改变开关，仍保留用户填写的地址。
         settings.sources.use_proxy = false;
         settings.build_frontend = false;
+        settings.skip_repository_update = false;
+        settings.skip_launcher_check = false;
         settings.audio_enabled = false;
         settings.system_notifications = false;
         settings.disable_background_video = false;

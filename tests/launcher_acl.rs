@@ -3,7 +3,7 @@
 use tauri::ipc::Origin;
 
 const CONTROL: &[&str] = &[
-    "launcher_start",
+    "launcher_start", "launcher_start_offline",
     "launcher_deploy",
     "launcher_stop",
     "launcher_repair",

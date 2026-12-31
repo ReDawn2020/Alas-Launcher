@@ -238,12 +238,13 @@ export function App({ defaultAccentColor = "#4cc2ff" }: { defaultAccentColor?: s
       clearTimeout(timer);
     };
   }, [connection, state?.backend_running, state?.task_id]);
-  const act = async (name: string) => {
+  const act = async (name: string, taskId?: number) => {
     if (pending) return;
     setPending(true);
     setActionError("");
     try {
-      await command<string | boolean>(name);
+      if (taskId === undefined) await command<string | boolean>(name);
+      else await command(name, { taskId });
       setDialog(null);
     } catch (error) {
       setActionError(String(error));
@@ -256,7 +257,7 @@ export function App({ defaultAccentColor = "#4cc2ff" }: { defaultAccentColor?: s
   const active = !!state && busy(state);
   const error = state?.error;
   // 连接错误整页收敛为单个报错弹窗（ConnectionDialog），不再走通用错误弹窗。
-  const shownError = connection ? null : error || actionError || bridgeError;
+  const shownError = connection ? null : actionError || error || bridgeError;
   const mainAction = state?.backend_running
     ? "launcher_open_webui"
     : phase === "error" && state?.operation === "repair"
@@ -301,7 +302,7 @@ export function App({ defaultAccentColor = "#4cc2ff" }: { defaultAccentColor?: s
   // 出现新错误时自动弹出错误报告（PCL 风格）；关闭后可经“查看错误详情”重开。
   useEffect(() => {
     if (shownError) setErrorDialogOpen(true);
-  }, [shownError]);
+  }, [shownError, state?.task_id]);
   const killConflicts = async () => {
     if (pending || !conflicts?.length) return;
     setPending(true);
@@ -672,10 +673,14 @@ export function App({ defaultAccentColor = "#4cc2ff" }: { defaultAccentColor?: s
       )}
       {shownError && errorDialogOpen && (
         <ErrorDialog
-          title={errorTitle}
+          title={state?.can_start_offline ? t("err_git_fetch") : errorTitle}
+          offline={state?.can_start_offline && state.can_start && phase === "error" && !actionError ? {
+            label: t("offline_once"), pending,
+            onClick: () => void act("launcher_start_offline", state.task_id),
+          } : undefined}
           advice={state?.error_hint && !connection ? state.error_hint : undefined}
           log={shownError}
-          hint={t("need_log_help")}
+          hint={state?.can_start_offline ? t("offline_hint") : t("need_log_help")}
           downloadLabel={t("download_error_log")}
           packingLabel={t("packing_log")}
           closeLabel={t("close")}
@@ -754,6 +759,9 @@ export function App({ defaultAccentColor = "#4cc2ff" }: { defaultAccentColor?: s
           cancelLabel={t("cancel")}
           launchOnStartupLabel={t("settings_launch_on_startup")}
           autoStartServiceLabel={t("settings_auto_start_service")}
+          skipRepositoryLabel={t("settings_skip_repository")}
+          skipRepositoryHint={t("settings_skip_repository_hint")}
+          skipLauncherLabel={t("settings_skip_launcher")}
           buildFrontendLabel={t("settings_build_frontend")}
           buildFrontendHint={t("settings_build_frontend_hint")}
           keepWebviewOnTrayLabel={t("settings_keep_webview_tray")}

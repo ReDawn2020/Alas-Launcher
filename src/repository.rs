@@ -588,6 +588,15 @@ fn yaml_scalar(value: &str) -> String {
     if plain { value.to_owned() } else { format!("'{}'", value.replace('\'', "''")) }
 }
 
+#[derive(Debug)]
+pub(crate) struct RepositoryUnavailable;
+impl std::fmt::Display for RepositoryUnavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", rust_i18n::t!("launcher.repository_unavailable"))
+    }
+}
+impl std::error::Error for RepositoryUnavailable {}
+
 fn update_at(root: &Path, git: &Path, selected: &Repository, cancel: &AtomicBool, proxy: Option<&str>) -> Result<UpdateOutcome> {
     ensure_not_cancelled(cancel)?;
     let repository = run_git(git, root, &["rev-parse", "--is-inside-work-tree"], cancel, proxy)?;
@@ -597,7 +606,7 @@ fn update_at(root: &Path, git: &Path, selected: &Repository, cancel: &AtomicBool
         validate_url(&selected.url)?; validate_branch(&selected.branch)?;
         if fs::read_dir(root)?.next().is_some() { bail!("目标目录已有文件，未覆盖；请选择空目录或现有 Alas 仓库"); }
         let result = run_git(git, root, &["clone", "--single-branch", "--branch", &selected.branch, "--", &selected.url, "."], cancel, proxy)?;
-        if !result.success() { bail!("克隆所选仓库失败，请检查地址、分支及 Git 登录状态"); }
+        if !result.success() { return Err(RepositoryUnavailable.into()); }
         return Ok(UpdateOutcome::Updated);
     }
     if selected.url.is_empty() || selected.branch.is_empty() { return Ok(UpdateOutcome::SkippedNoRepository); }
@@ -610,7 +619,7 @@ fn update_at(root: &Path, git: &Path, selected: &Repository, cancel: &AtomicBool
     wait_for_git(&git_dir, &selected.branch, cancel)?;
     let started = Instant::now();
     let fetched = run_git(git, root, &["-c", "fetch.recurseSubmodules=false", "fetch", "--no-tags", "--no-recurse-submodules", "--", &selected.url, &selected.branch], cancel, proxy)?;
-    if !fetched.success() { bail!("获取所选仓库分支失败，现有文件未改动；请检查网络、分支及 Git 登录状态"); }
+    if !fetched.success() { return Err(RepositoryUnavailable.into()); }
     info!(elapsed_ms = started.elapsed().as_millis() as u64, "Repository fetch completed");
     let aligned = Instant::now();
     wait_for_git(&git_dir, &selected.branch, cancel)?;
@@ -724,7 +733,10 @@ fn run_git(git: &Path, root: &Path, args: &[&str], cancel: &AtomicBool, proxy: O
             if stdout.len() > 2 * 1024 * 1024 { bail!("Git 返回的文件列表过大，已停止更新"); }
             return Ok(GitOutput { status, stdout });
         }
-        if Instant::now() >= deadline { bail!("Git 操作超时，已停止任务；现有文件未被执行强制对齐"); }
+        if Instant::now() >= deadline {
+            if args.contains(&"fetch") || args.first() == Some(&"clone") { return Err(RepositoryUnavailable.into()); }
+            bail!("Git 操作超时，已停止任务");
+        }
         thread::sleep(Duration::from_millis(15));
     }
 }
@@ -901,6 +913,16 @@ mod tests {
         let nested = local.join("nested");
         fs::create_dir(&nested).unwrap();
         assert!(update_at(&nested, &git(), &selected, &AtomicBool::new(false), None).is_err());
+    }
+    #[test]
+    fn unreachable_repository_is_classified_without_touching_local_files() {
+        let (temp, _source, local) = fixture();
+        let selected = Repository { url: temp.path().join("missing").to_string_lossy().into_owned(), branch: "main".into() };
+        fs::write(local.join("tracked.txt"), "keep").unwrap();
+        let error = update_at(&local, &git(), &selected, &AtomicBool::new(false), None).unwrap_err();
+        assert!(error.is::<RepositoryUnavailable>());
+        assert_eq!(fs::read_to_string(local.join("tracked.txt")).unwrap(), "keep");
+        assert!(update_at(&local, &git(), &selected, &AtomicBool::new(true), None).unwrap_err().downcast_ref::<RepositoryUnavailable>().is_none());
     }
     #[test]
     fn incoming_untracked_collision_is_preserved() {

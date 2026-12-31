@@ -463,7 +463,40 @@ fn prepare_frontend(python: &Path, settings: &Settings, cancel: Arc<AtomicBool>,
     }
     build_frontend_at(&root, &private, &components::tools_dir(), python, &settings.sources, cancel, progress, updated && settings.build_frontend)
 }
-pub fn setup_azurpilot_repo(mut progress: impl FnMut(SplashUpdate), cancel: Arc<AtomicBool>, skip: bool, settings: &Settings) -> Result<Option<crate::environment_cleanup::EnvironmentUse>> {
+// 仅接受本仓库上次验证过的运行环境。失败时绝不回退到系统 Python 或联网安装。
+fn cached_python(root: &Path, private: &Path) -> Option<PathBuf> {
+    if !root.join("gui.py").is_file() || !repo_dependencies_ready(root)
+        || !repository::frontend_ready(&root.join("frontend/dist")) { return None; }
+    let record: RuntimeRecord = serde_json::from_slice(&fs::read(private.join("runtime.json")).ok()?).ok()?;
+    let expected = fingerprint(root);
+    if record.fingerprint != expected || !record.python.is_file() { return None; }
+    if crate::uv_runtime::is_project(root) {
+        let path = crate::uv_runtime::python(&crate::uv_runtime::environment(private, &expected));
+        if !same_path(&path, &record.python) { return None; }
+    }
+    Some(record.python)
+}
+
+pub(crate) fn offline_ready() -> bool {
+    let root = azurpilot_repo_dir();
+    cached_python(&root, &private_root_for(&root)).is_some()
+}
+
+fn local_environment(root: &Path, cancel: Arc<AtomicBool>, settings: &Settings) -> Result<Option<crate::environment_cleanup::EnvironmentUse>> {
+    let preparation = crate::environment_cleanup::Preparation::acquire(&repository::data_dir(), &repository::repository_key(root))?;
+    let private = private_root_for(root);
+    let python = cached_python(root, &private).ok_or_else(|| anyhow!(rust_i18n::t!("launcher.offline_incomplete").to_string()))?;
+    let usage = preparation.use_python(&python)?;
+    ensure_not_cancelled(&cancel)?;
+    if crate::uv_runtime::is_project(root) {
+        crate::uv_runtime::check_cached(root, &private, &settings.sources, cancel.clone())?;
+    }
+    if !usable_python(&python, root, &cancel)? { bail!(rust_i18n::t!("launcher.offline_incomplete").to_string()); }
+    *PYTHON.lock().unwrap() = Some(python);
+    Ok(usage)
+}
+
+pub fn setup_azurpilot_repo(mut progress: impl FnMut(SplashUpdate), cancel: Arc<AtomicBool>, skip: bool, offline: bool, settings: &Settings) -> Result<Option<crate::environment_cleanup::EnvironmentUse>> {
     let root = azurpilot_repo_dir();
     // 安装目录在本次进程中改过（还没重启）：提示重启，避免装到旧位置。
     if let Some(base) = crate::repository::stored_portable_root() {
@@ -477,12 +510,24 @@ pub fn setup_azurpilot_repo(mut progress: impl FnMut(SplashUpdate), cancel: Arc<
             bail!("安装目录已更改，请重启启动器后再启动。");
         }
     }
+    if (offline || skip) && (!root.join("gui.py").is_file() || !repo_dependencies_ready(&root)) {
+        bail!(rust_i18n::t!("launcher.offline_incomplete").to_string());
+    }
     // 点「启动」时才创建安装目录下的 `Alas`（首次启动前保持磁盘干净）。
     fs::create_dir_all(&root)?;
     let _session = crate::runtime_ownership::Scope::enter(crate::runtime_ownership::Session::create(&repository::data_dir(), &repository::repository_key(&root))?);
     crate::environment_cleanup::recover_previous_sessions(&repository::data_dir(), &repository::repository_key(&root), &cancel)?;
     env::set_current_dir(&root)?;
     progress(SplashUpdate::loading(rust_i18n::t!("setup.preparing_workspace"), rust_i18n::t!("setup.checking_env"), 5));
+    if skip || offline {
+        progress(SplashUpdate::loading(rust_i18n::t!("setup.checking_env"), rust_i18n::t!("launcher.local_start"), 25));
+    }
+    if offline {
+        let usage = local_environment(&root, cancel.clone(), settings)?;
+        ensure_not_cancelled(&cancel)?;
+        info!("Verified local runtime for a single offline launch");
+        return Ok(usage);
+    }
     if components::deployment_required(&root) { components::deploy(&root, &mut progress, cancel.clone(), false, &settings.sources)?; }
     let mut repository_updated = false;
     if !skip {
@@ -519,6 +564,26 @@ pub fn repair_environment(mut progress: impl FnMut(SplashUpdate), cancel: Arc<At
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn offline_requires_matching_runtime_and_complete_web_assets() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let private = root.join("private");
+        fs::create_dir_all(root.join("module")).unwrap();
+        fs::create_dir_all(root.join("frontend/dist/assets")).unwrap();
+        for file in ["gui.py", "pyproject.toml", "uv.lock"] { fs::write(root.join(file), "test").unwrap(); }
+        let fingerprint = fingerprint(root);
+        let python = crate::uv_runtime::python(&crate::uv_runtime::environment(&private, &fingerprint));
+        fs::create_dir_all(python.parent().unwrap()).unwrap();
+        fs::write(&python, "test").unwrap();
+        fs::write(private.join("runtime.json"), serde_json::to_vec(&RuntimeRecord { python: python.clone(), fingerprint }).unwrap()).unwrap();
+        fs::write(root.join("frontend/dist/index.html"), r#"<script src="/assets/a.js"></script>"#).unwrap();
+        assert!(cached_python(root, &private).is_none());
+        fs::write(root.join("frontend/dist/assets/a.js"), "x").unwrap();
+        assert_eq!(cached_python(root, &private), Some(python));
+        fs::write(root.join("uv.lock"), "changed").unwrap();
+        assert!(cached_python(root, &private).is_none());
+    }
     #[test]
     fn legacy_requirements_are_adapted_without_changing_original_text() {
         let text = "numpy==1.16.6 # old\nrequests==2.18.4\nav==10.0.0\npywin32==301\njellyfish==0.11.2\n";
