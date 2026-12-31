@@ -450,6 +450,28 @@ impl Launcher {
         Ok(())
     }
 
+    pub(crate) fn commit_launcher_update(&self, prepare: impl FnOnce() -> Result<()>) -> Result<()> {
+        {
+            let mut model = self.lock_model();
+            if model.active || model.exiting || model.committing || model.view.backend_running {
+                bail!(t!("launcher.busy"));
+            }
+            model.active = true;
+            model.committing = true;
+            model.touch();
+            self.changed.notify_all();
+        }
+        if let Err(error) = prepare() {
+            self.change(|model| {
+                model.active = false;
+                model.committing = false;
+                model.touch();
+            });
+            return Err(error);
+        }
+        Ok(())
+    }
+
     pub(crate) fn repository_editable(&self) -> bool {
         let model = self.lock_model();
         !model.active && !model.exiting && !model.view.backend_running
@@ -1325,31 +1347,31 @@ async fn repository_directory_pick(
 }
 
 #[tauri::command]
-fn launcher_update_check(window: WebviewWindow) -> Result<crate::self_update::UpdateStatus, String> {
+fn launcher_ready(window: WebviewWindow) -> Result<(), String> {
     authorize(&window, true)?;
-    crate::self_update::check().map_err(|error| format!("{error:#}"))
+    crate::update_watch::ready();
+    crate::self_update::cleanup_legacy();
+    Ok(())
 }
 
 #[tauri::command]
-fn launcher_update_apply(
+async fn launcher_update_check(window: WebviewWindow) -> Result<crate::self_update::UpdateStatus, String> {
+    authorize(&window, true)?;
+    tauri::async_runtime::spawn_blocking(crate::self_update::check)
+        .await.map_err(|e| e.to_string())?.map_err(|error| format!("{error:#}"))
+}
+
+#[tauri::command]
+async fn launcher_update_apply(
     window: WebviewWindow,
     app: tauri::AppHandle,
     controller: State<'_, Arc<Launcher>>,
 ) -> Result<(), String> {
     authorize(&window, true)?;
-    {
-        let model = controller.lock_model();
-        if model.active || model.exiting || model.view.backend_running {
-            return Err(t!("launcher.busy").to_string());
-        }
-    }
+    if !controller.repository_editable() { return Err(t!("launcher.busy").to_string()); }
     let allow_exit = controller.allow_exit.clone();
-    std::thread::spawn(move || {
-        if let Err(error) = crate::self_update::apply(&app, &allow_exit) {
-            tracing::warn!("Launcher self-update failed: {error:#}");
-        }
-    });
-    Ok(())
+    tauri::async_runtime::spawn_blocking(move || crate::self_update::apply(&app, &allow_exit))
+        .await.map_err(|e| e.to_string())?.map_err(|error| format!("{error:#}"))
 }
 
 #[tauri::command]
@@ -1395,6 +1417,7 @@ fn launcher_back(
 
 pub(crate) fn run() -> Result<()> {
     // 重启助手模式：只等待旧进程退出并启动新实例，不初始化 UI。
+    if crate::update_watch::run_if_requested()? { return Ok(()); }
     if let Some(code) = crate::restart::run_if_requested()? { std::process::exit(code); }
     #[cfg(windows)]
     {
@@ -1445,7 +1468,7 @@ pub(crate) fn run() -> Result<()> {
             else { let _ = show_launcher_home(app); }
         }))
         .invoke_handler(tauri::generate_handler![
-            launcher_context, launcher_snapshot, launcher_start, launcher_start_offline, launcher_deploy, launcher_stop, launcher_repair,
+            launcher_context, launcher_snapshot, launcher_ready, launcher_start, launcher_start_offline, launcher_deploy, launcher_stop, launcher_repair,
             repository_get, repository_set, repository_directory_get, repository_directory_set, repository_directory_pick,
             launcher_restart,
             launcher_update_check, launcher_update_apply, launcher_open_webui, launcher_show_home,
@@ -1481,7 +1504,7 @@ pub(crate) fn run() -> Result<()> {
             }
             create_tray(app)?;
             controller.dispatch();
-            if !settings_store.get().skip_launcher_check {
+            if !settings_store.get().skip_launcher_check && !crate::update_watch::supervised() {
                 crate::self_update::spawn_check(app.handle().clone(), allow_for_update.clone());
             }
             if !minimized { show_launcher_home(app.handle())?; }

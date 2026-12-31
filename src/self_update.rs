@@ -5,11 +5,10 @@
 //! - 不接入上游更新服务器、证书或 Mirror 酱；只有构建时设置
 //!   `AZURPILOT_LAUNCHER_UPDATE_URL`（或运行时同名环境变量）才会启用。
 //! - 清单与安装包都必须由维护者自己托管；安装包必须提供 SHA-256。
-//! - 替换方式：把正在运行的 exe 改名为 `.old`，复制新 exe 到原路径并启动，
-//!   然后退出当前进程；下次启动清理 `.old`。
+//! - 旧版本副本负责更新监督，首页完成初始化并回报版本后才清理备份。
 
 use anyhow::{anyhow, bail, Context, Result};
-use crate::window_util::CreateNoWindow;
+use tauri::Manager;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::{
@@ -19,7 +18,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, Ordering as AtomicOrdering},
-        Arc, Once,
+        Arc, Once, Mutex, MutexGuard,
     },
     time::Duration,
 };
@@ -34,6 +33,10 @@ struct Manifest {
     version: String,
     url: String,
     sha256: String,
+    #[serde(default)]
+    size: Option<u64>,
+    #[serde(default)]
+    platform: Option<String>,
     #[serde(default)]
     notes: String,
 }
@@ -60,8 +63,14 @@ pub(crate) struct UpdateStatus {
     pub configured: bool,
 }
 
+static UPDATE: Mutex<()> = Mutex::new(());
+fn reserve() -> Result<MutexGuard<'static, ()>> {
+    UPDATE.try_lock().map_err(|_| anyhow!(rust_i18n::t!("launcher.busy").to_string()))
+}
+
 /// 设置页「检查更新」：只查询清单并比较版本，不下载。
 pub(crate) fn check() -> Result<UpdateStatus> {
+    let _guard = reserve()?;
     let current = env!("CARGO_PKG_VERSION").to_owned();
     let Some(source) = update_source() else {
         return Ok(UpdateStatus { current, latest: None, notes: None, url: None, available: false, configured: false });
@@ -86,7 +95,6 @@ pub(crate) fn apply(app: &tauri::AppHandle, allow_exit: &Arc<AtomicBool>) -> Res
 
 /// 启动时调用：后台检查一次自更新；未配置清单地址时什么都不做。
 pub(crate) fn spawn_check(app: tauri::AppHandle, allow_exit: Arc<AtomicBool>) {
-    cleanup_previous();
     let Some(source) = update_source() else { return; };
     static STARTED: Once = Once::new();
     let mut start = false;
@@ -99,23 +107,32 @@ pub(crate) fn spawn_check(app: tauri::AppHandle, allow_exit: Arc<AtomicBool>) {
     });
 }
 
-/// 删除上次更新留下的 `ALASLauncher.exe.old` 与下载缓存。
-pub(crate) fn cleanup_previous() {
-    if let Ok(exe) = std::env::current_exe() {
-        let old = exe.with_extension("exe.old");
-        if old.is_file() { let _ = fs::remove_file(&old); }
-    }
-    let directory = updates_dir();
-    if directory.is_dir() { let _ = fs::remove_dir_all(&directory); }
+/// 兼容从旧版升级。只有缓存恰好等于运行中的版本才清掉这一份，不递归清空用户目录。
+pub(crate) fn cleanup_legacy() {
+    static CLEAN: Once = Once::new();
+    CLEAN.call_once(|| {
+        std::thread::spawn(|| {
+            let Ok(exe) = std::env::current_exe() else { return; };
+            let file = updates_dir().join(format!("ALASLauncher-{}.exe", env!("CARGO_PKG_VERSION")));
+            if file.is_file() && exe.with_extension("exe.old").is_file()
+                && fs::read(&file).is_ok_and(|bytes| fs::read(&exe).is_ok_and(|running| running == bytes)) {
+                let _ = fs::remove_file(exe.with_extension("exe.old"));
+                let _ = fs::remove_file(file);
+            }
+        });
+    });
 }
 
 fn check_and_apply(app: &tauri::AppHandle, allow_exit: &Arc<AtomicBool>, source: &str) -> Result<()> {
+    let _guard = reserve()?;
     let manifest = fetch_manifest(source)?;
     let current = env!("CARGO_PKG_VERSION");
     if compare_versions(&manifest.version, current) != Ordering::Greater {
         info!("Launcher {} is already up to date", current);
         return Ok(());
     }
+    let controller = app.state::<Arc<crate::launcher::Launcher>>();
+    if !controller.repository_editable() { bail!(rust_i18n::t!("launcher.busy")); }
     let notes = if manifest.notes.trim().is_empty() { String::new() } else { format!("\n\n{}", manifest.notes.trim()) };
     let confirmed = app
         .dialog()
@@ -131,9 +148,13 @@ fn check_and_apply(app: &tauri::AppHandle, allow_exit: &Arc<AtomicBool>, source:
         return Ok(());
     }
     fs::create_dir_all(updates_dir())?;
-    let download = updates_dir().join(format!("ALASLauncher-{}.exe", manifest.version));
-    download_package(&manifest.url, manifest.sha256.trim(), &download)?;
-    apply_update(&download, allow_exit, app)?;
+    let download = tempfile::Builder::new().prefix("launcher-").suffix(".part").tempfile_in(updates_dir())?.into_temp_path();
+    retry_download(|| download_package(&manifest, &download))?;
+    validate_platform(&download)?;
+    controller.commit_launcher_update(|| crate::update_watch::prepare(&download, &manifest.version, &manifest.sha256))?;
+    drop(download);
+    allow_exit.store(true, AtomicOrdering::SeqCst);
+    app.exit(0);
     Ok(())
 }
 
@@ -150,13 +171,72 @@ fn fetch_manifest(source: &str) -> Result<Manifest> {
     let body = crate::http_client::read_limited(client.get(source), 512 * 1024, cancel)
         .map_err(|error| anyhow!("无法读取启动器更新清单：{error}"))?;
     let manifest: Manifest = serde_json::from_slice(&body).context("启动器更新清单格式无效")?;
-    if manifest.version.trim().is_empty() || manifest.url.trim().is_empty() || manifest.sha256.trim().len() != 64 {
-        bail!("启动器更新清单缺少 version/url/sha256");
-    }
+    validate_manifest(&manifest)?;
+    if source.starts_with("https:") && !manifest.url.starts_with("https:") { bail!("更新地址不能从 HTTPS 降级"); }
     Ok(manifest)
 }
 
-fn download_package(url: &str, digest: &str, target: &Path) -> Result<()> {
+fn validate_manifest(manifest: &Manifest) -> Result<()> {
+    let version = &manifest.version;
+    let core = version.split('-').next().unwrap_or_default();
+    let url = reqwest::Url::parse(&manifest.url).context("更新地址无效")?;
+    if version.len() > 96 || core.split('.').count() != 3 || !core.split('.').all(|p| p.parse::<u64>().is_ok())
+        || !version.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
+        || !matches!(url.scheme(), "https" | "http") || !url.username().is_empty() || url.password().is_some()
+        || manifest.sha256.len() != 64 || !manifest.sha256.bytes().all(|b| b.is_ascii_hexdigit())
+        || manifest.size.is_some_and(|n| n == 0 || n > MAX_UPDATE_BYTES) {
+        bail!("启动器更新清单格式或大小无效");
+    }
+    let platform = match (std::env::consts::OS, std::env::consts::ARCH) {
+        ("windows", "x86_64") => "win-x64", ("windows", "aarch64") => "win-arm64",
+        ("macos", "aarch64") => "mac-arm64", ("macos", "x86_64") => "mac-x64",
+        ("linux", "aarch64") => "linux-arm64", _ => "linux-x64",
+    };
+    if manifest.platform.as_deref().is_some_and(|name| name != platform) { bail!("更新包与当前平台不匹配"); }
+    Ok(())
+}
+
+fn validate_platform(path: &Path) -> Result<()> {
+    #[cfg(windows)]
+    {
+        use std::io::{Read, Seek, SeekFrom};
+        let mut file = File::open(path)?;
+        let mut header = [0; 64];
+        file.read_exact(&mut header)?;
+        if &header[..2] != b"MZ" { bail!("无效的 Windows 更新包"); }
+        file.seek(SeekFrom::Start(u32::from_le_bytes(header[60..64].try_into().unwrap()) as u64))?;
+        let mut pe = [0; 6];
+        file.read_exact(&mut pe)?;
+        let machine = if cfg!(target_arch = "aarch64") { 0xaa64 } else { 0x8664 };
+        if &pe[..4] != b"PE\0\0" || u16::from_le_bytes([pe[4], pe[5]]) != machine {
+            bail!("更新程序体系结构不匹配");
+        }
+    }
+    #[cfg(not(windows))]
+    if !path.is_file() { bail!("无法读取更新包"); }
+    Ok(())
+}
+
+#[derive(Debug)]
+struct Interrupted;
+impl std::fmt::Display for Interrupted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { write!(f, "下载中断，请稍后重试") }
+}
+impl std::error::Error for Interrupted {}
+
+fn retry_download(mut attempt: impl FnMut() -> Result<()>) -> Result<()> {
+    for delay in [250, 750] {
+        match attempt() {
+            Err(error) if error.is::<Interrupted>() => std::thread::sleep(Duration::from_millis(delay)),
+            other => return other,
+        }
+    }
+    attempt()
+}
+
+fn download_package(manifest: &Manifest, target: &Path) -> Result<()> {
+    let url = &manifest.url;
+    let digest = &manifest.sha256;
     let cancel = Arc::new(AtomicBool::new(false));
     let client = crate::http_client::Client::builder()
         .standard_tls()
@@ -167,9 +247,11 @@ fn download_package(url: &str, digest: &str, target: &Path) -> Result<()> {
         .user_agent("AlasLauncher/self-update")
         .build()?;
     let response = crate::cancel::request(client.get(url), &cancel)
-        .map_err(|_| anyhow!("无法连接启动器更新下载源"))?
-        .error_for_status()
-        .map_err(|_| anyhow!("启动器更新下载源返回错误"))?;
+        .map_err(|_| Interrupted)?;
+    let status = response.status();
+    if status.is_server_error() || matches!(status.as_u16(), 408 | 429) { return Err(Interrupted.into()); }
+    if status.as_u16() != 200 { bail!("启动器下载源返回 HTTP {}", status.as_u16()); }
+    let declared = response.content_length();
     if response.content_length().is_some_and(|length| length > MAX_UPDATE_BYTES) { bail!("启动器更新包超过大小限制"); }
     let mut body = crate::cancel::body(response, cancel.clone());
     let mut file = File::create(target)?;
@@ -177,52 +259,19 @@ fn download_package(url: &str, digest: &str, target: &Path) -> Result<()> {
     let mut received = 0u64;
     let mut buffer = [0u8; 64 * 1024];
     loop {
-        let count = std::io::Read::read(&mut body, &mut buffer).map_err(|_| anyhow!("下载中断，请稍后重试"))?;
+        let count = std::io::Read::read(&mut body, &mut buffer).map_err(|_| Interrupted)?;
         if count == 0 { break; }
         received += count as u64;
         if received > MAX_UPDATE_BYTES { bail!("启动器更新包超过大小限制"); }
         file.write_all(&buffer[..count])?;
         hash.update(&buffer[..count]);
     }
-    if received == 0 { bail!("启动器更新包为空"); }
+    if received == 0 || declared.is_some_and(|n| n != received)
+        || manifest.size.is_some_and(|n| n != received) { return Err(Interrupted.into()); }
     file.sync_all()?;
     if format!("{:x}", hash.finalize()) != digest.to_ascii_lowercase() {
-        let _ = fs::remove_file(target);
         bail!("启动器更新包 SHA-256 校验失败");
     }
-    Ok(())
-}
-
-fn apply_update(new_exe: &Path, allow_exit: &Arc<AtomicBool>, app: &tauri::AppHandle) -> Result<()> {
-    let exe = std::env::current_exe()?;
-    let old = exe.with_extension("exe.old");
-    if old.exists() { let _ = fs::remove_file(&old); }
-    fs::rename(&exe, &old).with_context(|| format!("无法重命名当前启动器：{}", exe.display()))?;
-    if let Err(error) = fs::copy(new_exe, &exe) {
-        let _ = fs::rename(&old, &exe);
-        return Err(error).with_context(|| format!("无法写入新启动器：{}", exe.display()));
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(&exe, fs::Permissions::from_mode(0o755));
-    }
-    // 由同一 exe 的重启助手等待本进程退出后再启动新实例；直接 spawn 会被
-    // 单实例插件当成第二次启动，转发参数后立即退出，导致更新后没有窗口。
-    let mut command = std::process::Command::new(&exe);
-    command.arg(crate::restart::HELPER_FLAG)
-        .arg(std::process::id().to_string())
-        .arg(&exe)
-        .create_no_window();
-    if let Ok(directory) = std::env::current_dir() { command.current_dir(directory); }
-    if let Err(error) = command.spawn() {
-        let _ = fs::remove_file(&exe);
-        let _ = fs::rename(&old, &exe);
-        return Err(error).context("无法启动更新后的启动器");
-    }
-    info!("Launcher updated; restarting into the new executable");
-    allow_exit.store(true, AtomicOrdering::SeqCst);
-    app.exit(0);
     Ok(())
 }
 
@@ -273,6 +322,32 @@ fn split_version(value: &str) -> (Vec<u64>, Vec<String>) {
 mod tests {
     use super::*;
 
+    #[test]
+    fn rejects_bad_platform_and_digest_but_accepts_legacy_manifest() {
+        let mut manifest: Manifest = serde_json::from_value(serde_json::json!({
+            "version":"0.1.0-RedawnUI.5", "url":"http://example.invalid/app.exe", "sha256":"A".repeat(64)
+        })).unwrap();
+        validate_manifest(&manifest).unwrap();
+        manifest.platform = Some("wrong".into());
+        assert!(validate_manifest(&manifest).is_err());
+        manifest.platform = None;
+        manifest.version = "../../outside".into();
+        assert!(validate_manifest(&manifest).is_err());
+        manifest.version = "0.1.0".into();
+        manifest.sha256 = "z".repeat(64);
+        assert!(validate_manifest(&manifest).is_err());
+    }
+    #[test]
+    fn single_flight_and_only_transient_downloads_are_retried() {
+        let guard = reserve().unwrap();
+        assert!(reserve().is_err());
+        drop(guard);
+        let mut calls = 0;
+        retry_download(|| { calls += 1; if calls == 1 { Err(Interrupted.into()) } else { Ok(()) } }).unwrap();
+        assert_eq!(calls, 2);
+        assert!(retry_download(|| { calls += 1; bail!("摘要错误") }).is_err());
+        assert_eq!(calls, 3);
+    }
     #[test]
     fn compares_numeric_and_prerelease_versions() {
         assert_eq!(compare_versions("3.1.5", "3.1.4"), Ordering::Greater);

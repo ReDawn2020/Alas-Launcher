@@ -89,6 +89,13 @@ export function App({ defaultAccentColor = "#4cc2ff" }: { defaultAccentColor?: s
     () => translator(localeOverride ?? context.locale),
     [localeOverride, context.locale],
   );
+  const acknowledged = useRef(false);
+  useEffect(() => {
+    if (native && state && context.version && mediaPrefsLoaded && !acknowledged.current) {
+      acknowledged.current = true;
+      void command("launcher_ready").catch((error) => setBridgeError(String(error)));
+    }
+  }, [state, context.version, mediaPrefsLoaded]);
   const connection = location.hash.startsWith("#/connection-error");
   useEffect(() => {
     document.documentElement.lang = localeOverride ?? context.locale;

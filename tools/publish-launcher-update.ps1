@@ -123,12 +123,14 @@ $manifestJson = @{
     version = $Version
     url     = "$Server/$Repo/releases/download/v$Version/ALASLauncher.exe"
     sha256  = $hash
+    size    = $size
+    platform = "win-x64"
     notes   = $Notes
 } | ConvertTo-Json -Compress
 $body = @{
     content = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($manifestJson))
     sha     = $existing.sha
-    message = "release v$Version"
+    message = "发布 Windows 启动器 v$Version"
 } | ConvertTo-Json -Compress
 Invoke-RestMethod -Method Put -Uri $contentsUrl -Headers $auth -Body $body -ContentType 'application/json' | Out-Null
 

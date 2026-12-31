@@ -30,10 +30,7 @@ pub(crate) fn run_if_requested() -> Result<Option<i32>> {
         .context("重启助手缺少启动器路径")?
         .clone();
 
-    let deadline = Instant::now() + WAIT_TIMEOUT;
-    while process_alive(pid) && Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(150));
-    }
+    wait_for_exit(pid)?;
 
     let mut command = std::process::Command::new(&exe);
     command.create_no_window();
@@ -43,8 +40,16 @@ pub(crate) fn run_if_requested() -> Result<Option<i32>> {
     Ok(Some(0))
 }
 
+pub(crate) fn wait_for_exit(pid: u32) -> Result<()> {
+    let deadline = Instant::now() + WAIT_TIMEOUT;
+    while process_alive(pid) {
+        if Instant::now() >= deadline { anyhow::bail!("旧启动器未退出，已取消重启"); }
+        std::thread::sleep(Duration::from_millis(150));
+    }
+    Ok(())
+}
+
 /// 只查询单个 PID 是否存在，不读取完整进程表以外的信息。
 fn process_alive(pid: u32) -> bool {
-    let system = sysinfo::System::new_all();
-    system.process(sysinfo::Pid::from_u32(pid)).is_some()
+    crate::runtime_ownership::process_may_exist(sysinfo::Pid::from_u32(pid))
 }
