@@ -1043,8 +1043,10 @@ mod tests {
             let port = listener.local_addr().unwrap().port();
             let server = std::thread::spawn(move || {
                 let (mut stream, _) = listener.accept().unwrap();
-                let mut request = [0u8; 512];
-                let _ = stream.read(&mut request).unwrap();
+                stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut line = String::new();
+                loop { line.clear(); if reader.read_line(&mut line).unwrap() == 0 || line == "\r\n" { break; } }
                 write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nX-Alas-Session: {id}\r\n\r\n").unwrap();
             });
             assert_eq!(probe_html(port, &AtomicBool::new(false), Duration::from_secs(2), Some("current")), ok);
